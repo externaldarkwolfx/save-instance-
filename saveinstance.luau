@@ -62,10 +62,6 @@ local service = setmetatable({}, {
 local StreamBuffer
 do
 	local filename = "StreamBuffer"
-
-	local StreamBuffer
-do
-	local filename = "StreamBuffer"
 	local raw = game:HttpGet("https://raw.githubusercontent.com/externaldarkwolfx/SomeHub/main/" .. filename .. ".luau", true)
 	local fn, err = loadstring(raw, filename)
 	if not fn then
