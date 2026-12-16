@@ -3705,7 +3705,7 @@ end
 --- @field SaveCacheInterval number -- How much XML data the script holds in memory while saving. Lower values update the status more often but are slower. This does not write to disk. When `KillAllScripts` is on, this also sets the script timeout between 20 and 30 seconds. ___Default:___ 0x1600 * 10
 --- @field SharedBinaryStrings boolean -- Store the same binary data (meshes, images, ...) only once in the file. This makes saves with repeated data smaller. Files with all unique data can get slightly bigger. This is not an official Roblox format, but Studio can still open the file. ___Default:___ false
 --- @field TreatUnionsAsParts boolean -- Change all [PartOperation]s (unions and intersections) into [Part]s. **RISKY:** you lose the merged shape, but executors that cannot read unions will still show visible parts. ___Default:___ false
---- @field StreamIn boolean -- When `Workspace.StreamingEnabled` is enabled, fly/move the player (and call `RequestStreamAroundAsync`) to `Object`, `ExtraInstances`, `StreamPositions`, or `Workspace` targets and wait for parts to stream in before saving. ___Default:___ false
+--- @field StreamIn boolean -- Sweep `Object`, `ExtraInstances`, `StreamPositions`, or `Workspace` targets before saving. With `Workspace.StreamingEnabled`, also call `RequestStreamAroundAsync`; without it, movement, chunk snapshots, and terrain capture still run over the currently replicated map. ___Default:___ false
 --- @field StreamMode string -- How `StreamIn` loads areas: `"fly"` (teleports & anchors character + `RequestStreamAroundAsync`), `"tween"` (flies character at `StreamFlySpeed` + `RequestStreamAroundAsync`), or `"request"` (only `RequestStreamAroundAsync`, no character movement). ___Default:___ `"fly"`
 --- @field StreamWaitTime number -- Seconds to wait after the last streamed descendant arrives before moving on or saving. ___Default:___ 1.5
 --- @field StreamTimeout number -- Maximum seconds to wait per target point while streaming. ___Default:___ 10
@@ -6819,10 +6819,11 @@ local function synsaveinstance(...)
 		end
 	end
 
-	if OPTIONS.StreamIn and service.Workspace.StreamingEnabled then
+	if OPTIONS.StreamIn and service.Workspace then
 		local streamOk, streamErr = xpcall(function()
 		local LocalPlayer = service.Players.LocalPlayer
 		if LocalPlayer then
+			local streamingEnabled = service.Workspace.StreamingEnabled
 			local streamMode = string.lower(tostring(OPTIONS.StreamMode or "fly"))
 			local waitTime = tonumber(OPTIONS.StreamWaitTime) or 1.5
 			local timeout = tonumber(OPTIONS.StreamTimeout) or 10
@@ -7163,7 +7164,14 @@ local function synsaveinstance(...)
 					end
 				end)
 
-				pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, pos, timeout)
+				if streamingEnabled then
+					local requestStreamAroundAsync = LocalPlayer.RequestStreamAroundAsync
+					if type(requestStreamAroundAsync) == "function" then
+						pcall(requestStreamAroundAsync, LocalPlayer, pos, timeout)
+					elseif __DEBUG_MODE then
+						__DEBUG_MODE("StreamIn: RequestStreamAroundAsync unavailable; using movement fallback")
+					end
+				end
 
 				while os.clock() - lastAdded < waitTime and os.clock() - pointStart < timeout do
 					if StatusText then
