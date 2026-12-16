@@ -3956,6 +3956,7 @@ local function synsaveinstance(...)
 
 		OptionsAliases = { -- You can't really modify these as a user (because they're read before user's Options are loaded)
 			AnonymousMode = "Anonymous",
+			StreamFly = "StreamIn",
 			Blacklist = "IgnoreList",
 			ClassIgnoreList = "IgnoreList",
 			Clipboard = "CopyToClipboard",
@@ -6837,7 +6838,11 @@ local function synsaveinstance(...)
 		end
 	end
 
-	if OPTIONS.StreamIn and service.Workspace.StreamingEnabled then
+	if type(OPTIONS.StreamIn) == "string" and SaveInstanceOptions_valid.StreamMode == nil then
+		OPTIONS.StreamMode = string.lower(OPTIONS.StreamIn)
+	end
+
+	if OPTIONS.StreamIn then
 		local streamOk, streamErr = xpcall(function()
 		local LocalPlayer = service.Players.LocalPlayer
 		if LocalPlayer then
