@@ -170,9 +170,11 @@ do
 	end
 end
 
-local identify_executor = identifyexecutor or getexecutorname or whatexecutor
+local identify_executor = rawget(_G, "identifyexecutor")
+	or rawget(_G, "getexecutorname")
+	or rawget(_G, "whatexecutor")
 
-local EXECUTOR_NAME = identify_executor and identify_executor() or ""
+local EXECUTOR_NAME = type(identify_executor) == "function" and select(1, identify_executor()) or ""
 
 local setrbxclipboard = global_container.setrbxclipboard
 
@@ -180,14 +182,14 @@ local setrbxclipboard = global_container.setrbxclipboard
 local gethiddenproperty = global_container.gethiddenproperty
 local gethiddenproperty_fallback
 
--- These should be universal enough
-local lz4compress = lz4compress
-local zstdcompress = zstdcompress
-local appendfile = appendfile
-local delfile = delfile
-local isfile = isfile
-local readfile = readfile
-local writefile = writefile
+-- Optional executor globals are resolved without shadowing undeclared globals.
+local lz4compress = rawget(_G, "lz4compress")
+local zstdcompress = rawget(_G, "zstdcompress")
+local appendfile = rawget(_G, "appendfile")
+local delfile = rawget(_G, "delfile")
+local isfile = rawget(_G, "isfile")
+local readfile = rawget(_G, "readfile")
+local writefile = rawget(_G, "writefile")
 
 local getscriptbytecode = global_container.getscriptbytecode -- * A lot of assumptions are made based on whether this function is defined or not. So in certain edge cases, like if the environment defines "decompile" or "getscripthash" function yet doesn't define this function there might be loss of functionality of the saveinstance. Although that would be very rare and weird
 local base64encode = global_container.base64encode
@@ -4764,9 +4766,12 @@ local function synsaveinstance(...)
 	end
 
 	local function GetLocalPlayer()
+		local lp = service.Players.LocalPlayer
+		if lp then
+			return lp
+		end
+		service.Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
 		return service.Players.LocalPlayer
-			or service.Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
-			or service.Players.LocalPlayer
 	end
 
 	local function get_size_format()
