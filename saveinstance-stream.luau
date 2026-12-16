@@ -3706,7 +3706,7 @@ end
 --- @field SharedBinaryStrings boolean -- Store the same binary data (meshes, images, ...) only once in the file. This makes saves with repeated data smaller. Files with all unique data can get slightly bigger. This is not an official Roblox format, but Studio can still open the file. ___Default:___ false
 --- @field TreatUnionsAsParts boolean -- Change all [PartOperation]s (unions and intersections) into [Part]s. **RISKY:** you lose the merged shape, but executors that cannot read unions will still show visible parts. ___Default:___ false
 --- @field StreamIn boolean -- When `Workspace.StreamingEnabled` is enabled, fly/move the player (and call `RequestStreamAroundAsync`) to `Object`, `ExtraInstances`, `StreamPositions`, or `Workspace` targets and wait for parts to stream in before saving. ___Default:___ false
---- @field StreamMode string -- How `StreamIn` loads areas: `"fly"` (teleports & anchors character + `RequestStreamAroundAsync`), `"tween"` (flies character at `StreamFlySpeed` + `RequestStreamAroundAsync`), or `"request"` (only `RequestStreamAroundAsync`, no character movement). ___Default:___ `"fly"`
+--- @field StreamMode string | false -- How `StreamIn` loads areas: `"fly"` (teleports & anchors character + `RequestStreamAroundAsync`), `"tween"` (flies character at `StreamFlySpeed` + `RequestStreamAroundAsync`), `"request"` (only `RequestStreamAroundAsync`, no character movement), or `false` when disabled. Defaults to `"fly"` when `StreamIn` is enabled. ___Default:___ false
 --- @field StreamWaitTime number -- Seconds to wait after the last streamed descendant arrives before moving on or saving. ___Default:___ 1.5
 --- @field StreamTimeout number -- Maximum seconds to wait per target point while streaming. ___Default:___ 10
 --- @field StreamStep number -- Grid spacing in studs when sweeping large models or areas. ___Default:___ 150
@@ -3883,7 +3883,7 @@ local function synsaveinstance(...)
 		SafeMode = false,
 		BoostFPS = false,
 		StreamIn = false,
-		StreamMode = "fly",
+		StreamMode = false,
 		StreamWaitTime = 1.5,
 		StreamTimeout = 10,
 		StreamStep = 150,
@@ -4176,6 +4176,24 @@ local function synsaveinstance(...)
 
 		if directInstances and SaveInstanceOptions_valid.mode == nil then
 			OPTIONS.mode = "invalidmode"
+		end
+
+		if SaveInstanceOptions_valid.StreamMode and OPTIONS.StreamMode == false then
+			OPTIONS.StreamIn = false
+		elseif SaveInstanceOptions_valid.StreamIn == nil then
+			if type(OPTIONS.StreamMode) == "string" and OPTIONS.StreamMode ~= "" then
+				OPTIONS.StreamIn = true
+			elseif type(OPTIONS.StreamPositions) == "table" and #OPTIONS.StreamPositions > 0 then
+				OPTIONS.StreamIn = true
+			end
+		end
+
+		if OPTIONS.StreamIn then
+			if not OPTIONS.StreamMode or OPTIONS.StreamMode == true then
+				OPTIONS.StreamMode = "fly"
+			end
+		else
+			OPTIONS.StreamMode = false
 		end
 	end
 
