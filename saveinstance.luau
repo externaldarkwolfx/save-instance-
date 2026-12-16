@@ -2,6 +2,38 @@
 --!optimize 2
 -- https://discord.gg/wx4ThpAsmw
 
+print("[USSI] UniversalSynSaveInstance script has started")
+
+local USSI_PRECHECK_DONE = false
+if not USSI_PRECHECK_DONE then
+	USSI_PRECHECK_DONE = true
+
+	local function ussiPrecheck(name, ok, detail)
+		if ok then
+			print("[USSI] PASS: " .. name)
+		else
+			warn("[USSI] FAIL: " .. name .. (detail and (" - " .. tostring(detail)) or ""))
+		end
+	end
+
+	ussiPrecheck("Luau runtime", type(loadstring) == "function")
+	ussiPrecheck("Roblox game", typeof(game) == "Instance")
+
+	local compileOk, compiled, precheckValue = pcall(function()
+		local fn = loadstring("return 1 + 1")
+		if not fn then
+			return false, nil
+		end
+		local runOk, value = pcall(fn)
+		return runOk, value
+	end)
+	if compileOk and compiled then
+		ussiPrecheck("Luau compile/run", precheckValue == 2, precheckValue)
+	else
+		ussiPrecheck("Luau compile/run", false, compiled)
+	end
+end
+
 local function string_find(s, pattern, init)
 	if type(s) ~= "string" or type(pattern) ~= "string" then
 		return nil
@@ -763,6 +795,10 @@ local attributeRefsInline = false
 
 local buildAttributeBlob
 
+local function isInstanceHandle(value)
+	return tostring(typeof(value)) == "InstanceHandle"
+end
+
 local Attribute_Encoders
 Attribute_Encoders = {
 	_packMultiple = function(encoder, value1, value2, value3)
@@ -950,7 +986,7 @@ Attribute_Encoders = {
 			local keyStr = keys[i]
 			local value = raw[keyMap[keyStr]]
 			-- Nested InstanceHandles require Roblox's unavailable ExpandedSerializer.
-			if typeof(value) == "InstanceHandle" then
+			if isInstanceHandle(value) then
 				continue
 			end
 
@@ -1937,6 +1973,13 @@ do
 
 		for attr, val in attrs do
 			local t = resolveTypeName(val)
+
+			-- Use the safe InstanceHandle helper while rebuilding attribute references.
+			for _, value in attrs do
+				if isInstanceHandle(value) then
+					-- handle InstanceHandle references if needed
+				end
+			end
 
 			local encoder = Attribute_Encoders[t]
 			if not encoder then
