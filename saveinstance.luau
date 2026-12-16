@@ -1,10 +1,52 @@
 --!native
 --!optimize 2
---!divine-intellect
 -- https://discord.gg/wx4ThpAsmw
 
 local function string_find(s, pattern, init)
-	return string.find(s, pattern, init, true)
+	if type(s) ~= "string" or type(pattern) ~= "string" then
+		return nil
+	end
+
+	local find = string and string.find
+	if type(find) == "function" then
+		return find(s, pattern, init, true)
+	end
+
+	-- Compatibility fallback for executors that do not expose string.find.
+	init = init or 1
+	if init < 1 then
+		init = 1
+	end
+	local finish = #s - #pattern + 1
+	for i = init, finish do
+		if string.sub(s, i, i + #pattern - 1) == pattern then
+			return i, i + #pattern - 1
+		end
+	end
+	return nil
+end
+
+local function loadRemoteModule(filename, url)
+	local httpOk, raw = pcall(function()
+		return game:HttpGet(url, true)
+	end)
+	if not httpOk or type(raw) ~= "string" or raw == "" then
+		return nil, "Failed to download " .. filename
+	end
+
+	local compileOk, fn, compileErr = pcall(loadstring, raw, filename)
+	if not compileOk then
+		return nil, "Failed to compile " .. filename .. ": " .. tostring(fn)
+	end
+	if not fn then
+		return nil, "Failed to compile " .. filename .. ": " .. tostring(compileErr)
+	end
+
+	local runOk, value, extra = pcall(fn)
+	if not runOk then
+		return nil, "Failed to run " .. filename .. ": " .. tostring(value)
+	end
+	return value, nil, extra
 end
 
 local function arrayToDict(t, mixedMode, valueOverride, typeStrict)
@@ -43,11 +85,30 @@ end
 
 local service = setmetatable({}, {
 	__index = function(self, serviceName)
-		local o, s = pcall(Instance.new, serviceName)
-		local Service = o and s
-			or game:GetService(serviceName)
-			or settings():GetService(serviceName)
-			or UserSettings():GetService(serviceName)
+		local ok, s = pcall(Instance.new, serviceName)
+		local Service = ok and s
+		if not Service then
+			ok, s = pcall(game.GetService, game, serviceName)
+			if ok then
+				Service = s
+			end
+		end
+		if not Service and type(settings) == "function" then
+			ok, s = pcall(function()
+				return settings():GetService(serviceName)
+			end)
+			if ok then
+				Service = s
+			end
+		end
+		if not Service and type(UserSettings) == "function" then
+			ok, s = pcall(function()
+				return UserSettings():GetService(serviceName)
+			end)
+			if ok then
+				Service = s
+			end
+		end
 
 		-- if cloneref then
 		-- 	Service = cloneref(Service)
@@ -62,25 +123,33 @@ local service = setmetatable({}, {
 local StreamBuffer
 do
 	local filename = "StreamBuffer"
-	local raw = game:HttpGet("https://raw.githubusercontent.com/externaldarkwolfx/SomeHub/main/" .. filename .. ".luau", true)
-	local fn, err = loadstring(raw, filename)
-	if not fn then
-		error("Failed to compile " .. filename .. ": " .. tostring(err))
+	local streamErr
+	StreamBuffer, streamErr = loadRemoteModule(
+		filename,
+		"https://raw.githubusercontent.com/externaldarkwolfx/SomeHub/main/" .. filename .. ".luau"
+	)
+	if not StreamBuffer then
+		error(streamErr)
 	end
-	StreamBuffer = fn()
 end
 
 local global_container
 do
 	local filename = "UniversalMethodFinder"
+	local finder, finderErr
+	finder, finderErr, global_container = loadRemoteModule(
+		filename,
+		"https://raw.githubusercontent.com/externaldarkwolfx/SomeHub/main/" .. filename .. ".luau"
+	)
+	if not finder then
+		error(finderErr)
+	end
 
-	local finder
-	finder, global_container = loadstring(
-		game:HttpGet("https://raw.githubusercontent.com/externaldarkwolfx/SomeHub/main/" .. filename .. ".luau", true),
-		filename
-	)()
+	if type(finder) ~= "function" then
+		error(filename .. " did not return a callable finder")
+	end
 
-	finder({
+	local finderOk, discoveryErr = pcall(finder, {
 		-- request = 'string.find(...,"request",nil,true) and not string.find(...,"internal",nil,true)',
 		base64encode = 'local a={...}local b=a[1]local function c(a,b)return string.find(a,b,nil,true)end;return c(b,"encode")and(c(b,"base64")or c(string.lower(tostring(a[2])),"base64"))',
 		base64decode = 'local a={...}local b=a[1]local function c(a,b)return string.find(a,b,nil,true)end;return c(b,"decode")and(c(b,"base64")or c(string.lower(tostring(a[2])),"base64"))',
@@ -96,6 +165,9 @@ do
 		setrbxclipboard = 'string.find(...,"set",nil,true) and string.find(...,"rbx",nil,true) and string.find(...,"clipboard",nil,true)',
 		-- setthreadidentity = 'string.find(...,"identity",nil,true) and string.find(...,"set",nil,true)',
 	}, true, 10)
+	if not finderOk then
+		warn("UniversalMethodFinder: optional method discovery failed: " .. tostring(discoveryErr))
+	end
 end
 
 local identify_executor = identifyexecutor or getexecutorname or whatexecutor
