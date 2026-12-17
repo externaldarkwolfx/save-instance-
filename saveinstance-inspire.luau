@@ -3900,7 +3900,7 @@ local function synsaveinstance(...)
 		SaveSpecialProperties = false,
 		ResumeFromCrash = false,
 		ShutdownWhenDone = false,
-		DashboardEnabled = false,
+		DashboardEnabled = true,
 		DashboardUrl = "http://127.0.0.1:8765",
 		DashboardToken = false,
 		AntiIdle = true,
@@ -7809,14 +7809,21 @@ local function synsaveinstance(...)
 		or request
 		or (http and http.request)
 	local inspireWarned = false
+	local inspireLogFile = USSI_FOLDER .. "inspire_events.jsonl"
 	local function inspirePost(payload)
 		if not OPTIONS.DashboardEnabled then
 			return
 		end
+		local encoded = service.HttpService:JSONEncode(payload)
+		if appendfile then
+			pcall(appendfile, inspireLogFile, encoded .. "\n")
+		elseif writefile then
+			pcall(writefile, inspireLogFile, encoded .. "\n")
+		end
 		if not inspireHttp then
 			if not inspireWarned then
 				inspireWarned = true
-				warn("[SaveInstance-inspire] DashboardEnabled=true but no HTTP request function found")
+				warn("[SaveInstance-inspire] No HTTP request function found; wrote telemetry to " .. inspireLogFile)
 			end
 			return
 		end
@@ -7829,11 +7836,18 @@ local function synsaveinstance(...)
 				Url = tostring(OPTIONS.DashboardUrl or "http://127.0.0.1:8765") .. "/api/ingest",
 				Method = "POST",
 				Headers = headers,
-				Body = service.HttpService:JSONEncode(payload),
+				Body = encoded,
 			})
-			if not okReq and not inspireWarned then
-				inspireWarned = true
-				warn("[SaveInstance-inspire] Dashboard POST failed:", res)
+			if not okReq then
+				if not inspireWarned then
+					inspireWarned = true
+					warn("[SaveInstance-inspire] Dashboard POST error:", res, "— fallback saved to", inspireLogFile)
+				end
+			elseif type(res) == "table" and res.StatusCode and res.StatusCode ~= 200 then
+				if not inspireWarned then
+					inspireWarned = true
+					warn("[SaveInstance-inspire] Dashboard POST HTTP", res.StatusCode, res.StatusMessage or "", "— fallback saved to", inspireLogFile)
+				end
 			end
 		end)
 	end
