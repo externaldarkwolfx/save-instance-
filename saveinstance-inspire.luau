@@ -3723,6 +3723,7 @@ end
 --- @field DashboardEnabled boolean -- Send live collection telemetry to the SaveInstance-inspire localhost dashboard (`http://127.0.0.1:8765`). ___Default:___ false
 --- @field DashboardUrl string -- Base URL of the SaveInstance-inspire dashboard server. ___Default:___ `"http://127.0.0.1:8765"`
 --- @field DashboardToken string | false -- Optional Bearer token for the SaveInstance-inspire dashboard server. ___Default:___ false
+--- @field DashboardTransport string -- Telemetry transport: `"auto"` (try WebSocket + HTTP with fallback), `"http"`, or `"ws"`. ___Default:___ `"auto"`
 --- @field __DEBUG_MODE boolean | ((...any) -> ()) -- Print debug warnings for unusual cases. If you pass a function, the script uses it instead of `warn`. ___Default:___ false
 
 --- @interface OptionsAliases
@@ -3903,6 +3904,7 @@ local function synsaveinstance(...)
 		DashboardEnabled = true,
 		DashboardUrl = "http://127.0.0.1:8765",
 		DashboardToken = false,
+		DashboardTransport = "auto",
 		AntiIdle = true,
 		Anonymous = false,
 		ReadMe = true,
@@ -7810,6 +7812,81 @@ local function synsaveinstance(...)
 		or (http and http.request)
 	local inspireWarned = false
 	local inspireLogFile = USSI_FOLDER .. "inspire_events.jsonl"
+	local inspireBaseUrl = string.gsub(tostring(OPTIONS.DashboardUrl or "http://127.0.0.1:8765"), "/+$", "")
+	local inspireTransport = string.lower(tostring(OPTIONS.DashboardTransport or "auto"))
+	local inspireWsConnect = (WebSocket and WebSocket.connect)
+		or (GLOBAL_ENV.WebSocket and GLOBAL_ENV.WebSocket.connect)
+		or (syn and syn.websocket and syn.websocket.connect)
+		or (GLOBAL_ENV.syn and GLOBAL_ENV.syn.websocket and GLOBAL_ENV.syn.websocket.connect)
+		or (websocket and websocket.connect)
+		or (GLOBAL_ENV.websocket and GLOBAL_ENV.websocket.connect)
+	local inspireWs = nil
+	local inspireWsUrl = string.gsub(string.gsub(inspireBaseUrl, "^https://", "wss://"), "^http://", "ws://")
+		.. "/ws?executor="
+		.. service.HttpService:UrlEncode(EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox")
+	if type(OPTIONS.DashboardToken) == "string" and OPTIONS.DashboardToken ~= "" then
+		inspireWsUrl ..= "&token=" .. service.HttpService:UrlEncode(OPTIONS.DashboardToken)
+	end
+
+	local function ensureInspireWs()
+		if inspireWs or not inspireWsConnect or inspireTransport == "http" then
+			return inspireWs
+		end
+		local okWs, ws = pcall(inspireWsConnect, inspireWsUrl)
+		if okWs and ws then
+			inspireWs = ws
+			pcall(function()
+				ws:Send(service.HttpService:JSONEncode({
+					type = "ping",
+					executor = EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox",
+				}))
+			end)
+		end
+		return inspireWs
+	end
+
+	local function sendViaHttp(encoded)
+		if not inspireHttp then
+			return false
+		end
+		local headers = { ["Content-Type"] = "application/json" }
+		if type(OPTIONS.DashboardToken) == "string" and OPTIONS.DashboardToken ~= "" then
+			headers["Authorization"] = "Bearer " .. OPTIONS.DashboardToken
+		end
+		local okReq, res = pcall(inspireHttp, {
+			Url = inspireBaseUrl .. "/api/ingest",
+			Method = "POST",
+			Headers = headers,
+			Body = encoded,
+		})
+		if okReq and (type(res) ~= "table" or not res.StatusCode or res.StatusCode == 200) then
+			return true
+		end
+		if not inspireWarned then
+			inspireWarned = true
+			warn("[SaveInstance-inspire] HTTP POST failed:", okReq and (res.StatusCode or "error") or res)
+		end
+		return false
+	end
+
+	local function sendViaWs(encoded)
+		local ws = ensureInspireWs()
+		if not ws then
+			return false
+		end
+		local okSend = pcall(function()
+			ws:Send(encoded)
+		end)
+		if not okSend then
+			pcall(function()
+				ws:Close()
+			end)
+			inspireWs = nil
+			return false
+		end
+		return true
+	end
+
 	local function inspirePost(payload)
 		if not OPTIONS.DashboardEnabled then
 			return
@@ -7820,48 +7897,52 @@ local function synsaveinstance(...)
 		elseif writefile then
 			pcall(writefile, inspireLogFile, encoded .. "\n")
 		end
-		if not inspireHttp then
+		if not inspireHttp and not inspireWsConnect then
 			if not inspireWarned then
 				inspireWarned = true
-				warn("[SaveInstance-inspire] No HTTP request function found; wrote telemetry to " .. inspireLogFile)
+				warn("[SaveInstance-inspire] No HTTP or WebSocket function found; wrote telemetry to " .. inspireLogFile)
 			end
 			return
 		end
 		task.spawn(function()
-			local headers = { ["Content-Type"] = "application/json" }
-			if type(OPTIONS.DashboardToken) == "string" and OPTIONS.DashboardToken ~= "" then
-				headers["Authorization"] = "Bearer " .. OPTIONS.DashboardToken
-			end
-			local okReq, res = pcall(inspireHttp, {
-				Url = tostring(OPTIONS.DashboardUrl or "http://127.0.0.1:8765") .. "/api/ingest",
-				Method = "POST",
-				Headers = headers,
-				Body = encoded,
-			})
-			if not okReq then
-				if not inspireWarned then
+			if inspireTransport == "ws" then
+				if not sendViaWs(encoded) and not inspireWarned then
 					inspireWarned = true
-					warn("[SaveInstance-inspire] Dashboard POST error:", res, "— fallback saved to", inspireLogFile)
+					warn("[SaveInstance-inspire] WebSocket send failed; fallback saved to", inspireLogFile)
 				end
-			elseif type(res) == "table" and res.StatusCode and res.StatusCode ~= 200 then
-				if not inspireWarned then
-					inspireWarned = true
-					warn("[SaveInstance-inspire] Dashboard POST HTTP", res.StatusCode, res.StatusMessage or "", "— fallback saved to", inspireLogFile)
+			elseif inspireTransport == "http" then
+				sendViaHttp(encoded)
+			else
+				-- "auto": try WebSocket first, fall back to HTTP (or vice versa)
+				if not sendViaWs(encoded) then
+					sendViaHttp(encoded)
 				end
 			end
 		end)
 	end
 
 	if OPTIONS.DashboardEnabled then
+		if inspireHttp and inspireTransport ~= "ws" then
+			task.spawn(function()
+				pcall(inspireHttp, {
+					Url = inspireBaseUrl .. "/api/ping?executor=" .. service.HttpService:UrlEncode(EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox"),
+					Method = "GET",
+				})
+			end)
+		end
+		if inspireWsConnect and inspireTransport ~= "http" then
+			task.spawn(ensureInspireWs)
+		end
 		inspirePost({
 			session_id = inspireSessionId,
 			new_session = true,
+			executor = EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox",
 			place_id = game.PlaceId,
-			place_name = PlaceName,
+			place_name = PlaceName or ("Place " .. tostring(game.PlaceId)),
 			status = "Running",
 			snapshot_version = 1,
 			logs = {
-				{ level = "INFO", message = "Collector started for " .. tostring(PlaceName) },
+				{ level = "INFO", message = "Collector started for " .. tostring(PlaceName or game.PlaceId) },
 			},
 		})
 	end
