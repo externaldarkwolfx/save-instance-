@@ -81,7 +81,7 @@ do
 	)()
 
 	finder({
-		-- request = 'string.find(...,"request",nil,true) and not string.find(...,"internal",nil,true)',
+		request = 'string.find(...,"request",nil,true) and not string.find(...,"internal",nil,true)',
 		base64encode = 'local a={...}local b=a[1]local function c(a,b)return string.find(a,b,nil,true)end;return c(b,"encode")and(c(b,"base64")or c(string.lower(tostring(a[2])),"base64"))',
 		base64decode = 'local a={...}local b=a[1]local function c(a,b)return string.find(a,b,nil,true)end;return c(b,"decode")and(c(b,"base64")or c(string.lower(tostring(a[2])),"base64"))',
 		-- cloneref = 'string.find(...,"clone",nil,true) and string.find(...,"ref",nil,true)',
@@ -7798,14 +7798,26 @@ local function synsaveinstance(...)
 		gethiddenproperty = nil
 	end
 
-	elapse_t = os.clock()
-	table.clear(sharedStrings)
-	sharedStringId = 1e15
-
 	local inspireSessionId = "SES-" .. string.sub(string.gsub(service.HttpService:GenerateGUID(false), "-", ""), 1, 8)
-	local inspireHttp = (syn and syn.request) or http_request or request or (http and http.request)
+	local inspireHttp = global_container.request
+		or (GLOBAL_ENV.syn and GLOBAL_ENV.syn.request)
+		or GLOBAL_ENV.http_request
+		or GLOBAL_ENV.request
+		or (GLOBAL_ENV.http and GLOBAL_ENV.http.request)
+		or (syn and syn.request)
+		or http_request
+		or request
+		or (http and http.request)
+	local inspireWarned = false
 	local function inspirePost(payload)
-		if not (OPTIONS.DashboardEnabled and inspireHttp) then
+		if not OPTIONS.DashboardEnabled then
+			return
+		end
+		if not inspireHttp then
+			if not inspireWarned then
+				inspireWarned = true
+				warn("[SaveInstance-inspire] DashboardEnabled=true but no HTTP request function found")
+			end
 			return
 		end
 		task.spawn(function()
@@ -7813,12 +7825,16 @@ local function synsaveinstance(...)
 			if type(OPTIONS.DashboardToken) == "string" and OPTIONS.DashboardToken ~= "" then
 				headers["Authorization"] = "Bearer " .. OPTIONS.DashboardToken
 			end
-			pcall(inspireHttp, {
+			local okReq, res = pcall(inspireHttp, {
 				Url = tostring(OPTIONS.DashboardUrl or "http://127.0.0.1:8765") .. "/api/ingest",
 				Method = "POST",
 				Headers = headers,
 				Body = service.HttpService:JSONEncode(payload),
 			})
+			if not okReq and not inspireWarned then
+				inspireWarned = true
+				warn("[SaveInstance-inspire] Dashboard POST failed:", res)
+			end
 		end)
 	end
 
@@ -7835,6 +7851,10 @@ local function synsaveinstance(...)
 			},
 		})
 	end
+
+	elapse_t = os.clock()
+	table.clear(sharedStrings)
+	sharedStringId = 1e15
 
 	local ok, err = xpcall(save_game, function(err)
 		return debug.traceback(err)
