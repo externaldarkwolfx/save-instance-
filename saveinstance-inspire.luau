@@ -5463,6 +5463,135 @@ local function synsaveinstance(...)
 	--   tag       -- written as the class name (XML). May be an unknown class.
 	--   class     -- the resolved, instantiable class (binary INST). Never unknown.
 	--   propClass -- whose property list to read (union rewrite points elsewhere)
+	local inspireSessionId = "SES-" .. string.sub(string.gsub(service.HttpService:GenerateGUID(false), "-", ""), 1, 8)
+	local inspireHttp = request
+		or http_request
+		or (syn and syn.request)
+		or (http and http.request)
+		or GLOBAL_ENV.request
+		or GLOBAL_ENV.http_request
+		or (GLOBAL_ENV.syn and GLOBAL_ENV.syn.request)
+		or (GLOBAL_ENV.http and GLOBAL_ENV.http.request)
+		or global_container.request
+	local inspireWarned = false
+	local inspireLogFile = USSI_FOLDER .. "inspire_events.jsonl"
+	local inspireBaseUrl = string.gsub(tostring(OPTIONS.DashboardUrl or "http://127.0.0.1:8765"), "/+$", "")
+	local inspireTransport = string.lower(tostring(OPTIONS.DashboardTransport or "auto"))
+	local inspireWsConnect = (WebSocket and WebSocket.connect)
+		or (GLOBAL_ENV.WebSocket and GLOBAL_ENV.WebSocket.connect)
+		or (syn and syn.websocket and syn.websocket.connect)
+		or (GLOBAL_ENV.syn and GLOBAL_ENV.syn.websocket and GLOBAL_ENV.syn.websocket.connect)
+		or (websocket and websocket.connect)
+		or (GLOBAL_ENV.websocket and GLOBAL_ENV.websocket.connect)
+	local inspireWs = nil
+	local inspireWsUrl = string.gsub(string.gsub(inspireBaseUrl, "^https://", "wss://"), "^http://", "ws://")
+		.. "/ws?executor="
+		.. service.HttpService:UrlEncode(EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox")
+	if type(OPTIONS.DashboardToken) == "string" and OPTIONS.DashboardToken ~= "" then
+		inspireWsUrl ..= "&token=" .. service.HttpService:UrlEncode(OPTIONS.DashboardToken)
+	end
+
+	local function ensureInspireWs()
+		if inspireWs or not inspireWsConnect or inspireTransport == "http" then
+			return inspireWs
+		end
+		local okWs, ws = pcall(inspireWsConnect, inspireWsUrl)
+		if okWs and ws then
+			inspireWs = ws
+			pcall(function()
+				ws:Send(service.HttpService:JSONEncode({
+					type = "ping",
+					executor = EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox",
+				}))
+			end)
+		end
+		return inspireWs
+	end
+
+	local function sendViaHttp(encoded)
+		if not inspireHttp then
+			return false, false
+		end
+		local headers = { ["Content-Type"] = "application/json" }
+		if type(OPTIONS.DashboardToken) == "string" and OPTIONS.DashboardToken ~= "" then
+			headers["Authorization"] = "Bearer " .. OPTIONS.DashboardToken
+		end
+		local okReq, res = pcall(inspireHttp, {
+			Url = inspireBaseUrl .. "/api/ingest",
+			Method = "POST",
+			Headers = headers,
+			Body = encoded,
+		})
+		if okReq and type(res) == "table" and (not res.StatusCode or res.StatusCode == 200) then
+			local ackOk = false
+			if type(res.Body) == "string" and res.Body ~= "" then
+				local okDec, decoded = pcall(service.HttpService.JSONDecode, service.HttpService, res.Body)
+				if okDec and type(decoded) == "table" and decoded.ok == true then
+					ackOk = true
+				end
+			end
+			return true, ackOk
+		elseif okReq and res ~= nil then
+			return true, false
+		end
+		if not inspireWarned then
+			inspireWarned = true
+			warn("[SaveInstance-inspire] HTTP POST failed:", okReq and (type(res) == "table" and res.StatusCode or "error") or res)
+		end
+		return false, false
+	end
+
+	local function sendViaWs(encoded)
+		local ws = ensureInspireWs()
+		if not ws then
+			return false
+		end
+		local okSend = pcall(function()
+			ws:Send(encoded)
+		end)
+		if not okSend then
+			pcall(function()
+				ws:Close()
+			end)
+			inspireWs = nil
+			return false
+		end
+		return true
+	end
+
+	local function inspirePost(payload)
+		if not OPTIONS.DashboardEnabled then
+			return
+		end
+		local encoded = service.HttpService:JSONEncode(payload)
+		if appendfile then
+			pcall(appendfile, inspireLogFile, encoded .. "\n")
+		elseif writefile then
+			pcall(writefile, inspireLogFile, encoded .. "\n")
+		end
+		if not inspireHttp and not inspireWsConnect then
+			if not inspireWarned then
+				inspireWarned = true
+				warn("[SaveInstance-inspire] No HTTP or WebSocket function found; wrote telemetry to " .. inspireLogFile)
+			end
+			return
+		end
+		task.spawn(function()
+			if inspireTransport == "ws" then
+				if not sendViaWs(encoded) and not inspireWarned then
+					inspireWarned = true
+					warn("[SaveInstance-inspire] WebSocket send failed; fallback saved to", inspireLogFile)
+				end
+			elseif inspireTransport == "http" then
+				sendViaHttp(encoded)
+			else
+				if not sendViaWs(encoded) then
+					sendViaHttp(encoded)
+				end
+			end
+		end)
+	end
+
 	local function collect(roots)
 		local ctx = {
 			entries = {},
@@ -5579,6 +5708,58 @@ local function synsaveinstance(...)
 
 			refs[instance] = ctx.instCount
 			ctx.instCount += 1
+
+			if OPTIONS.DashboardEnabled and not virtual and ctx.instCount <= 2000 then
+				local liveBatch = ctx._liveBatch
+				if not liveBatch then
+					liveBatch = {}
+					ctx._liveBatch = liveBatch
+				end
+				local svcName = "Workspace"
+				pcall(function()
+					local cur = instance
+					while cur.Parent and cur.Parent ~= game do
+						cur = cur.Parent
+					end
+					if cur.Parent == game then
+						svcName = cur.ClassName
+					end
+				end)
+				local px, py, pz
+				if instance:IsA("BasePart") then
+					px, py, pz = instance.Position.X, instance.Position.Y, instance.Position.Z
+				elseif instance:IsA("Model") then
+					local okPv, pv = pcall(instance.GetPivot, instance)
+					if okPv then
+						px, py, pz = pv.Position.X, pv.Position.Y, pv.Position.Z
+					end
+				end
+				table.insert(liveBatch, {
+					object_id = string.format("OBJ-%06d", ctx.instCount),
+					name = name,
+					class_name = class,
+					service = svcName,
+					parent_name = parent and parent.Name or svcName,
+					full_path = instance:GetFullName(),
+					child_count = 0,
+					status = "Captured",
+					snapshot_version = 1,
+					pos_x = px,
+					pos_y = py,
+					pos_z = pz,
+					cell_id = px and string.format("CELL-%d-%d", px // 150, pz // 150) or "",
+					description = "Collected live",
+				})
+				if #liveBatch >= 150 then
+					local sendBatch = liveBatch
+					ctx._liveBatch = {}
+					inspirePost({
+						session_id = inspireSessionId,
+						status = string.format("Collecting (%d objects)", ctx.instCount),
+						objects = sendBatch,
+					})
+				end
+			end
 
 			local bucket = e.tag
 			if e.propsOnly then
@@ -6846,6 +7027,103 @@ local function synsaveinstance(...)
 		end
 	end
 
+	if OPTIONS.DashboardEnabled then
+		local execLabel = EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox"
+		local httpPingOk, wsPingOk, dataSendOk, dataAckOk = false, false, false, false
+		local pingMs = -1
+
+		if StatusText then
+			StatusText.Text = "Dashboard: Testing connection..."
+		end
+		print("[SaveInstance-inspire] Connection test -> " .. inspireBaseUrl)
+
+		if inspireHttp and inspireTransport ~= "ws" then
+			local tPing = os.clock()
+			local okPing, resPing = pcall(inspireHttp, {
+				Url = inspireBaseUrl .. "/api/ping?executor=" .. service.HttpService:UrlEncode(execLabel),
+				Method = "GET",
+				Headers = { ["Accept"] = "application/json" },
+			})
+			pingMs = math.round((os.clock() - tPing) * 1000)
+			if okPing and type(resPing) == "table" and resPing.StatusCode == 200 then
+				local okDec, dec = pcall(service.HttpService.JSONDecode, service.HttpService, tostring(resPing.Body or ""))
+				httpPingOk = okDec and type(dec) == "table" and dec.ok == true
+				if httpPingOk then
+					print(string.format("[SaveInstance-inspire] [PASS] HTTP Ping (%dms, server=%s)", pingMs, tostring(dec.server)))
+				else
+					warn("[SaveInstance-inspire] [FAIL] HTTP Ping: unexpected body", tostring(resPing.Body))
+				end
+			else
+				warn("[SaveInstance-inspire] [FAIL] HTTP Ping:", okPing and (type(resPing) == "table" and resPing.StatusCode or "invalid response") or resPing)
+			end
+		end
+
+		if inspireWsConnect and inspireTransport ~= "http" then
+			local ws = ensureInspireWs()
+			if ws then
+				wsPingOk = true
+				print("[SaveInstance-inspire] [PASS] WebSocket (/ws)")
+			else
+				warn("[SaveInstance-inspire] [FAIL] WebSocket (/ws) connect failed")
+			end
+		end
+
+		local initPayload = {
+			session_id = inspireSessionId,
+			new_session = true,
+			executor = execLabel,
+			place_id = game.PlaceId,
+			place_name = PlaceName or ("Place " .. tostring(game.PlaceId)),
+			status = "Running",
+			snapshot_version = 1,
+			ping_ms = pingMs >= 0 and pingMs or nil,
+			http_ok = httpPingOk,
+			ws_ok = wsPingOk,
+			send_ok = true,
+			logs = {
+				{
+					level = "INFO",
+					message = string.format(
+						"Connection test: HTTP=%s (%dms), WS=%s for %s",
+						tostring(httpPingOk),
+						pingMs,
+						tostring(wsPingOk),
+						tostring(PlaceName or game.PlaceId)
+					),
+				},
+			},
+		}
+		local initEncoded = service.HttpService:JSONEncode(initPayload)
+		if appendfile then
+			pcall(appendfile, inspireLogFile, initEncoded .. "\n")
+		elseif writefile then
+			pcall(writefile, inspireLogFile, initEncoded .. "\n")
+		end
+
+		if inspireTransport ~= "ws" and inspireHttp then
+			dataSendOk, dataAckOk = sendViaHttp(initEncoded)
+		end
+		if not dataSendOk and inspireTransport ~= "http" and wsPingOk then
+			dataSendOk = sendViaWs(initEncoded)
+		end
+
+		local connSummary = string.format(
+			"Dashboard: %s | Ping: %s | Send: %s | Ack: %s",
+			(httpPingOk or wsPingOk) and "Connected" or "Offline",
+			pingMs >= 0 and (pingMs .. "ms") or "N/A",
+			dataSendOk and "OK" or "FAIL",
+			dataAckOk and "OK" or (wsPingOk and "WS" or "NO")
+		)
+		if StatusText then
+			StatusText.Text = connSummary
+		end
+		if dataSendOk then
+			print("[SaveInstance-inspire] [PASS] " .. connSummary)
+		else
+			warn("[SaveInstance-inspire] [FAIL] " .. connSummary .. " | fallback: " .. inspireLogFile)
+		end
+	end
+
 	if type(OPTIONS.StreamIn) == "string" and SaveInstanceOptions_valid.StreamMode == nil then
 		OPTIONS.StreamMode = string.lower(OPTIONS.StreamIn)
 	end
@@ -7162,6 +7440,35 @@ local function synsaveinstance(...)
 						mats = mats,
 						occs = occs,
 					})
+					if OPTIONS.DashboardEnabled then
+						local nonAir, water = 0, 0
+						for x = 1, #occs do
+							for y = 1, #occs[x] do
+								for z = 1, #occs[x][y] do
+									if occs[x][y][z] > 0 then
+										nonAir += 1
+										if mats[x][y][z] == Enum.Material.Water then
+											water += 1
+										end
+									end
+								end
+							end
+						end
+						inspirePost({
+							session_id = inspireSessionId,
+							terrain = {
+								{
+									cell_id = "CELL-" .. tKey,
+									region_center = string.format("%.0f, %.0f, %.0f", pos.X, pos.Y, pos.Z),
+									voxel_count = #occs * #occs[1] * #occs[1][1],
+									non_air_voxels = nonAir,
+									water_voxels = water,
+									materials = { Water = water, Solid = nonAir - water },
+									status = "Captured",
+								},
+							},
+						})
+					end
 				end
 			end
 
@@ -7212,6 +7519,31 @@ local function synsaveinstance(...)
 				-- Save/snapshot this chunk before moving to the next chunk
 				captureNode(watchRoot)
 				captureTerrainAt(pos)
+
+				if OPTIONS.DashboardEnabled then
+					inspirePost({
+						session_id = inspireSessionId,
+						status = string.format("Streaming: %s (%d saved)", label, capturedCount),
+						cells = {
+							{
+								cell_id = "CELL-" .. cellKey(pos),
+								min_x = pos.X - step * 0.5,
+								min_y = pos.Y - terrainHeight * 0.5,
+								min_z = pos.Z - step * 0.5,
+								max_x = pos.X + step * 0.5,
+								max_y = pos.Y + terrainHeight * 0.5,
+								max_z = pos.Z + step * 0.5,
+								object_count = totalAdded,
+								captured_count = capturedCount,
+								failed_count = 0,
+								status = "Captured",
+							},
+						},
+						logs = {
+							{ level = "INFO", message = string.format("%s saved (%d new, %d total)", label, totalAdded, capturedCount) },
+						},
+					})
+				end
 
 				if StatusText then
 					StatusText.Text = string.format("%s - chunk saved (%d total)", label, capturedCount)
@@ -7798,237 +8130,6 @@ local function synsaveinstance(...)
 	if OPTIONS.IgnoreSpecialProperties and gethiddenproperty then
 		old_gethiddenproperty = gethiddenproperty
 		gethiddenproperty = nil
-	end
-
-	local inspireSessionId = "SES-" .. string.sub(string.gsub(service.HttpService:GenerateGUID(false), "-", ""), 1, 8)
-	local inspireHttp = request
-		or http_request
-		or (syn and syn.request)
-		or (http and http.request)
-		or GLOBAL_ENV.request
-		or GLOBAL_ENV.http_request
-		or (GLOBAL_ENV.syn and GLOBAL_ENV.syn.request)
-		or (GLOBAL_ENV.http and GLOBAL_ENV.http.request)
-		or global_container.request
-	local inspireWarned = false
-	local inspireLogFile = USSI_FOLDER .. "inspire_events.jsonl"
-	local inspireBaseUrl = string.gsub(tostring(OPTIONS.DashboardUrl or "http://127.0.0.1:8765"), "/+$", "")
-	local inspireTransport = string.lower(tostring(OPTIONS.DashboardTransport or "auto"))
-	local inspireWsConnect = (WebSocket and WebSocket.connect)
-		or (GLOBAL_ENV.WebSocket and GLOBAL_ENV.WebSocket.connect)
-		or (syn and syn.websocket and syn.websocket.connect)
-		or (GLOBAL_ENV.syn and GLOBAL_ENV.syn.websocket and GLOBAL_ENV.syn.websocket.connect)
-		or (websocket and websocket.connect)
-		or (GLOBAL_ENV.websocket and GLOBAL_ENV.websocket.connect)
-	local inspireWs = nil
-	local inspireWsUrl = string.gsub(string.gsub(inspireBaseUrl, "^https://", "wss://"), "^http://", "ws://")
-		.. "/ws?executor="
-		.. service.HttpService:UrlEncode(EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox")
-	if type(OPTIONS.DashboardToken) == "string" and OPTIONS.DashboardToken ~= "" then
-		inspireWsUrl ..= "&token=" .. service.HttpService:UrlEncode(OPTIONS.DashboardToken)
-	end
-
-	local function ensureInspireWs()
-		if inspireWs or not inspireWsConnect or inspireTransport == "http" then
-			return inspireWs
-		end
-		local okWs, ws = pcall(inspireWsConnect, inspireWsUrl)
-		if okWs and ws then
-			inspireWs = ws
-			pcall(function()
-				ws:Send(service.HttpService:JSONEncode({
-					type = "ping",
-					executor = EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox",
-				}))
-			end)
-		end
-		return inspireWs
-	end
-
-	local function sendViaHttp(encoded)
-		if not inspireHttp then
-			return false, false
-		end
-		local headers = { ["Content-Type"] = "application/json" }
-		if type(OPTIONS.DashboardToken) == "string" and OPTIONS.DashboardToken ~= "" then
-			headers["Authorization"] = "Bearer " .. OPTIONS.DashboardToken
-		end
-		local okReq, res = pcall(inspireHttp, {
-			Url = inspireBaseUrl .. "/api/ingest",
-			Method = "POST",
-			Headers = headers,
-			Body = encoded,
-		})
-		if okReq and type(res) == "table" and (not res.StatusCode or res.StatusCode == 200) then
-			local ackOk = false
-			if type(res.Body) == "string" and res.Body ~= "" then
-				local okDec, decoded = pcall(service.HttpService.JSONDecode, service.HttpService, res.Body)
-				if okDec and type(decoded) == "table" and decoded.ok == true then
-					ackOk = true
-				end
-			end
-			return true, ackOk
-		elseif okReq and res ~= nil then
-			return true, false
-		end
-		if not inspireWarned then
-			inspireWarned = true
-			warn("[SaveInstance-inspire] HTTP POST failed:", okReq and (type(res) == "table" and res.StatusCode or "error") or res)
-		end
-		return false, false
-	end
-
-	local function sendViaWs(encoded)
-		local ws = ensureInspireWs()
-		if not ws then
-			return false
-		end
-		local okSend = pcall(function()
-			ws:Send(encoded)
-		end)
-		if not okSend then
-			pcall(function()
-				ws:Close()
-			end)
-			inspireWs = nil
-			return false
-		end
-		return true
-	end
-
-	local function inspirePost(payload)
-		if not OPTIONS.DashboardEnabled then
-			return
-		end
-		local encoded = service.HttpService:JSONEncode(payload)
-		if appendfile then
-			pcall(appendfile, inspireLogFile, encoded .. "\n")
-		elseif writefile then
-			pcall(writefile, inspireLogFile, encoded .. "\n")
-		end
-		if not inspireHttp and not inspireWsConnect then
-			if not inspireWarned then
-				inspireWarned = true
-				warn("[SaveInstance-inspire] No HTTP or WebSocket function found; wrote telemetry to " .. inspireLogFile)
-			end
-			return
-		end
-		task.spawn(function()
-			if inspireTransport == "ws" then
-				if not sendViaWs(encoded) and not inspireWarned then
-					inspireWarned = true
-					warn("[SaveInstance-inspire] WebSocket send failed; fallback saved to", inspireLogFile)
-				end
-			elseif inspireTransport == "http" then
-				sendViaHttp(encoded)
-			else
-				-- "auto": try WebSocket first, fall back to HTTP (or vice versa)
-				if not sendViaWs(encoded) then
-					sendViaHttp(encoded)
-				end
-			end
-		end)
-	end
-
-	if OPTIONS.DashboardEnabled then
-		local execLabel = EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox"
-		local httpPingOk, wsPingOk, dataSendOk, dataAckOk = false, false, false, false
-		local pingMs = -1
-
-		if StatusText then
-			StatusText.Text = "Dashboard: Testing connection..."
-		end
-		print("[SaveInstance-inspire] Connection test -> " .. inspireBaseUrl)
-
-		-- 1. HTTP Ping Test (measures round-trip ms and verifies JSON response)
-		if inspireHttp and inspireTransport ~= "ws" then
-			local tPing = os.clock()
-			local okPing, resPing = pcall(inspireHttp, {
-				Url = inspireBaseUrl .. "/api/ping?executor=" .. service.HttpService:UrlEncode(execLabel),
-				Method = "GET",
-				Headers = { ["Accept"] = "application/json" },
-			})
-			pingMs = math.round((os.clock() - tPing) * 1000)
-			if okPing and type(resPing) == "table" and resPing.StatusCode == 200 then
-				local okDec, dec = pcall(service.HttpService.JSONDecode, service.HttpService, tostring(resPing.Body or ""))
-				httpPingOk = okDec and type(dec) == "table" and dec.ok == true
-				if httpPingOk then
-					print(string.format("[SaveInstance-inspire] [PASS] HTTP Ping (%dms, server=%s)", pingMs, tostring(dec.server)))
-				else
-					warn("[SaveInstance-inspire] [FAIL] HTTP Ping: unexpected body", tostring(resPing.Body))
-				end
-			else
-				warn("[SaveInstance-inspire] [FAIL] HTTP Ping:", okPing and (type(resPing) == "table" and resPing.StatusCode or "invalid response") or resPing)
-			end
-		end
-
-		-- 2. WebSocket Ping Test
-		if inspireWsConnect and inspireTransport ~= "http" then
-			local ws = ensureInspireWs()
-			if ws then
-				wsPingOk = true
-				print("[SaveInstance-inspire] [PASS] WebSocket (/ws)")
-			else
-				warn("[SaveInstance-inspire] [FAIL] WebSocket (/ws) connect failed")
-			end
-		end
-
-		-- 3. Data Send & Ack Check (initial session payload)
-		local initPayload = {
-			session_id = inspireSessionId,
-			new_session = true,
-			executor = execLabel,
-			place_id = game.PlaceId,
-			place_name = PlaceName or ("Place " .. tostring(game.PlaceId)),
-			status = "Running",
-			snapshot_version = 1,
-			ping_ms = pingMs >= 0 and pingMs or nil,
-			http_ok = httpPingOk,
-			ws_ok = wsPingOk,
-			send_ok = true,
-			logs = {
-				{
-					level = "INFO",
-					message = string.format(
-						"Connection test: HTTP=%s (%dms), WS=%s for %s",
-						tostring(httpPingOk),
-						pingMs,
-						tostring(wsPingOk),
-						tostring(PlaceName or game.PlaceId)
-					),
-				},
-			},
-		}
-		local initEncoded = service.HttpService:JSONEncode(initPayload)
-		if appendfile then
-			pcall(appendfile, inspireLogFile, initEncoded .. "\n")
-		elseif writefile then
-			pcall(writefile, inspireLogFile, initEncoded .. "\n")
-		end
-
-		-- Prefer HTTP for the initial data-send check when available so we verify the server's JSON ack body
-		if inspireTransport ~= "ws" and inspireHttp then
-			dataSendOk, dataAckOk = sendViaHttp(initEncoded)
-		end
-		if not dataSendOk and inspireTransport ~= "http" and wsPingOk then
-			dataSendOk = sendViaWs(initEncoded)
-		end
-
-		local connSummary = string.format(
-			"Dashboard: %s | Ping: %s | Send: %s | Ack: %s",
-			(httpPingOk or wsPingOk) and "Connected" or "Offline",
-			pingMs >= 0 and (pingMs .. "ms") or "N/A",
-			dataSendOk and "OK" or "FAIL",
-			dataAckOk and "OK" or (wsPingOk and "WS" or "NO")
-		)
-		if StatusText then
-			StatusText.Text = connSummary
-		end
-		if dataSendOk then
-			print("[SaveInstance-inspire] [PASS] " .. connSummary)
-		else
-			warn("[SaveInstance-inspire] [FAIL] " .. connSummary .. " | fallback: " .. inspireLogFile)
-		end
 	end
 
 	elapse_t = os.clock()
