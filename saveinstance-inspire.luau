@@ -7027,6 +7027,31 @@ local function synsaveinstance(...)
 		end
 	end
 
+	if OPTIONS.AntiIdle then
+		task.spawn(function()
+			local lp = GetLocalPlayer()
+			if lp then
+				Connect(lp.Idled, function()
+					pcall(function()
+						local vu = service.VirtualUser
+						if vu then
+							vu:CaptureController()
+							vu:ClickButton2(Vector2.new())
+						end
+					end)
+					pcall(function()
+						service.VirtualInputManager:SendMouseWheelEvent(
+							service.UserInputService:GetMouseLocation().X,
+							service.UserInputService:GetMouseLocation().Y,
+							true,
+							game
+						)
+					end)
+				end)
+			end
+		end)
+	end
+
 	if OPTIONS.DashboardEnabled then
 		local execLabel = EXECUTOR_NAME ~= "" and EXECUTOR_NAME or "Roblox"
 		local httpPingOk, wsPingOk, dataSendOk, dataAckOk = false, false, false, false
@@ -7347,6 +7372,7 @@ local function synsaveinstance(...)
 				return nil
 			end
 
+			local scannedInPass = 0
 			local function captureNode(parent)
 				if not preserveChunks then
 					return
@@ -7358,10 +7384,13 @@ local function synsaveinstance(...)
 					capturedChildren[parent] = bucket
 				end
 				for _, child in parent:GetChildren() do
+					scannedInPass += 1
+					if scannedInPass % 500 == 0 then
+						task.wait()
+					end
 					if child ~= myChar and not child:IsA("Terrain") then
 						visitedInstances[child] = true
 						if child:IsA("Folder") or child:IsA("Configuration") then
-							-- Preserve original container class so streamed-out Configurations aren't turned into Folders
 							if bucket[child] == nil then
 								local okPh, placeholder = pcall(Instance.new, child.ClassName)
 								if okPh and placeholder then
@@ -7374,18 +7403,10 @@ local function synsaveinstance(...)
 							end
 							captureNode(child)
 						else
+							local existing = bucket[child]
 							local descs = child:GetDescendants()
 							local descCount = #descs
-							local hasNewDesc = false
-							if bucket[child] ~= nil then
-								for _, d in descs do
-									if not visitedInstances[d] then
-										hasNewDesc = true
-										break
-									end
-								end
-							end
-							if bucket[child] == nil or hasNewDesc or (capturedDescCounts[child] or -1) < descCount then
+							if existing == nil or (capturedDescCounts[child] or -1) < descCount then
 								local cloned = cloneSafe(child)
 								if cloned then
 									bucket[child] = cloned
@@ -7475,7 +7496,7 @@ local function synsaveinstance(...)
 			local fIdx = 1
 			local frontierMaxTotal = 4096
 			local frontierWarned = false
-			local function processChunk(pos, label)
+			local function processChunk(pos, label, progressPct)
 				visitedCells[cellKey(pos)] = true
 				moveToPosition(pos)
 
@@ -7517,13 +7538,15 @@ local function synsaveinstance(...)
 				end)
 
 				-- Save/snapshot this chunk before moving to the next chunk
-				captureNode(watchRoot)
-				captureTerrainAt(pos)
+				scannedInPass = 0
+				pcall(captureNode, watchRoot)
+				pcall(captureTerrainAt, pos)
 
 				if OPTIONS.DashboardEnabled then
 					inspirePost({
 						session_id = inspireSessionId,
 						status = string.format("Streaming: %s (%d saved)", label, capturedCount),
+						progress = progressPct,
 						cells = {
 							{
 								cell_id = "CELL-" .. cellKey(pos),
@@ -7548,17 +7571,20 @@ local function synsaveinstance(...)
 				if StatusText then
 					StatusText.Text = string.format("%s - chunk saved (%d total)", label, capturedCount)
 				end
+				task.wait()
 			end
 
 			if #points > 0 then
 				for idx, pos in points do
-					processChunk(pos, string.format("Streaming %d/%d", idx, #points))
+					local pct = math.clamp(math.round(idx / #points * 100), 1, 99)
+					processChunk(pos, string.format("Streaming %d/%d", idx, #points), pct)
 				end
 			end
 
 			-- Drain frontier queue discovered via DescendantAdded boundary flood-fill
 			while fIdx <= #frontierQueue do
-				processChunk(frontierQueue[fIdx], string.format("Frontier %d/%d", fIdx, #frontierQueue))
+				local pct = math.clamp(math.round(fIdx / math.max(#frontierQueue, 1) * 100), 1, 99)
+				processChunk(frontierQueue[fIdx], string.format("Frontier %d/%d", fIdx, #frontierQueue), pct)
 				fIdx += 1
 			end
 
@@ -7739,18 +7765,6 @@ local function synsaveinstance(...)
 	if OPTIONS.BoostFPS then
 		pcall(function()
 			service.RunService:Set3dRenderingEnabled(false)
-		end)
-	end
-
-	if OPTIONS.AntiIdle then
-		local Idled = GetLocalPlayer().Idled
-		Connect(Idled, function()
-			service.VirtualInputManager:SendMouseWheelEvent(
-				service.UserInputService:GetMouseLocation().X,
-				service.UserInputService:GetMouseLocation().Y,
-				true,
-				game
-			)
 		end)
 	end
 
