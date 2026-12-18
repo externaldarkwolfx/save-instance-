@@ -7318,6 +7318,16 @@ local function synsaveinstance(...)
 			end
 
 			local function moveToPosition(pos)
+				if not (streamMovedRoot and streamMovedRoot.Parent) and (streamMode == "fly" or streamMode == "tween") then
+					char = LocalPlayer.Character
+					local newRoot = char and (char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart)
+					if newRoot and newRoot:IsA("BasePart") then
+						streamMovedRoot = newRoot
+						newRoot.Anchored = true
+						newRoot.AssemblyLinearVelocity = Vector3.zero
+						newRoot.AssemblyAngularVelocity = Vector3.zero
+					end
+				end
 				if not (streamMovedRoot and streamMovedRoot.Parent) then
 					return
 				end
@@ -7496,9 +7506,27 @@ local function synsaveinstance(...)
 			local fIdx = 1
 			local frontierMaxTotal = 4096
 			local frontierWarned = false
+			local chunkStepNum = 0
 			local function processChunk(pos, label, progressPct)
+				chunkStepNum += 1
 				visitedCells[cellKey(pos)] = true
-				moveToPosition(pos)
+				if StatusText then
+					StatusText.Text = string.format("%s: moving...", label)
+				end
+				if OPTIONS.DashboardEnabled and chunkStepNum >= 250 then
+					inspirePost({
+						session_id = inspireSessionId,
+						status = string.format("Streaming: %s (moving)", label),
+						progress = progressPct,
+						logs = {
+							{ level = "INFO", message = string.format("[TRACE] %s start @ (%.0f, %.0f, %.0f)", label, pos.X, pos.Y, pos.Z) },
+						},
+					})
+				end
+
+				local tMove = os.clock()
+				pcall(moveToPosition, pos)
+				local moveDt = os.clock() - tMove
 
 				local lastAdded = os.clock()
 				local pointStart = lastAdded
@@ -7522,27 +7550,43 @@ local function synsaveinstance(...)
 					end
 				end)
 
-				pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, pos, timeout)
+				-- Run RequestStreamAroundAsync in task.spawn with hard timeout so Roblox C++ never hangs the loop
+				local streamDone = false
+				task.spawn(function()
+					pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, pos, timeout)
+					streamDone = true
+				end)
 
-				while os.clock() - lastAdded < waitTime and os.clock() - pointStart < timeout do
+				while (not streamDone or os.clock() - lastAdded < waitTime) and os.clock() - pointStart < timeout do
 					if StatusText then
 						StatusText.Text = string.format("%s (%d new, %d saved)", label, totalAdded, capturedCount)
 					end
 					task.wait(0.1)
 				end
 				conn:Disconnect()
+				local streamDt = os.clock() - pointStart
 
-				pcall(function()
-					service.RunService.Heartbeat:Wait()
-					service.RunService.Heartbeat:Wait()
-				end)
+				task.wait(0.03)
 
 				-- Save/snapshot this chunk before moving to the next chunk
+				local tCap = os.clock()
 				scannedInPass = 0
-				pcall(captureNode, watchRoot)
-				pcall(captureTerrainAt, pos)
+				local okCap, errCap = pcall(captureNode, watchRoot)
+				local capDt = os.clock() - tCap
+
+				local tTer = os.clock()
+				local okTer, errTer = pcall(captureTerrainAt, pos)
+				local terDt = os.clock() - tTer
+
+				if not okCap or not okTer then
+					warn("[SaveInstance-inspire] chunk capture warn:", label, okCap and "" or errCap, okTer and "" or errTer)
+				end
 
 				if OPTIONS.DashboardEnabled then
+					local traceNote = ""
+					if chunkStepNum >= 250 or capDt > 2 or terDt > 2 then
+						traceNote = string.format(" [move=%.2fs stream=%.2fs cap=%.2fs ter=%.2fs ok=%s/%s]", moveDt, streamDt, capDt, terDt, tostring(okCap), tostring(okTer))
+					end
 					inspirePost({
 						session_id = inspireSessionId,
 						status = string.format("Streaming: %s (%d saved)", label, capturedCount),
@@ -7558,12 +7602,12 @@ local function synsaveinstance(...)
 								max_z = pos.Z + step * 0.5,
 								object_count = totalAdded,
 								captured_count = capturedCount,
-								failed_count = 0,
-								status = "Captured",
+								failed_count = (okCap and okTer) and 0 or 1,
+								status = (okCap and okTer) and "Captured" or "Failed",
 							},
 						},
 						logs = {
-							{ level = "INFO", message = string.format("%s saved (%d new, %d total)", label, totalAdded, capturedCount) },
+							{ level = (okCap and okTer) and "INFO" or "WARN", message = string.format("%s saved (%d new, %d total)%s", label, totalAdded, capturedCount, traceNote) },
 						},
 					})
 				end
