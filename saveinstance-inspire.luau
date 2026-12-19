@@ -5608,7 +5608,19 @@ local function synsaveinstance(...)
 		attributeRefsInline = OPTIONS.Binary
 
 		attributeRefOfHandle = function(handle)
-			return refs[handle:Get()]
+			if handle == nil then
+				return nil
+			end
+			local okGet, target = pcall(function()
+				if typeof(handle) == "Instance" then
+					return handle
+				end
+				return handle:Get()
+			end)
+			if okGet and typeof(target) == "Instance" then
+				return refs[target]
+			end
+			return nil
 		end
 
 		local deferred = {}
@@ -7591,6 +7603,7 @@ local function synsaveinstance(...)
 						session_id = inspireSessionId,
 						status = string.format("Streaming: %s (%d saved)", label, capturedCount),
 						progress = progressPct,
+						player_pos = { x = pos.X, y = pos.Y, z = pos.Z },
 						cells = {
 							{
 								cell_id = "CELL-" .. cellKey(pos),
@@ -7616,6 +7629,33 @@ local function synsaveinstance(...)
 					StatusText.Text = string.format("%s - chunk saved (%d total)", label, capturedCount)
 				end
 				task.wait()
+			end
+
+			if OPTIONS.DashboardEnabled and #points > 0 then
+				local pendingBatch = {}
+				for i, p in points do
+					table.insert(pendingBatch, {
+						cell_id = "CELL-" .. cellKey(p),
+						min_x = p.X - step * 0.5,
+						min_y = p.Y - terrainHeight * 0.5,
+						min_z = p.Z - step * 0.5,
+						max_x = p.X + step * 0.5,
+						max_y = p.Y + terrainHeight * 0.5,
+						max_z = p.Z + step * 0.5,
+						object_count = 0,
+						captured_count = 0,
+						failed_count = 0,
+						status = "Pending",
+					})
+					if #pendingBatch >= 200 or i == #points then
+						local toSend = pendingBatch
+						pendingBatch = {}
+						inspirePost({
+							session_id = inspireSessionId,
+							cells = toSend,
+						})
+					end
+				end
 			end
 
 			if #points > 0 then
