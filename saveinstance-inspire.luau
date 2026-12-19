@@ -3721,6 +3721,12 @@ end
 --- @field StreamMaxPasses number -- Maximum verification passes to check for missed/newly streamed models and fly to save them. ___Default:___ 2
 --- @field StreamTerrain boolean -- Capture terrain voxels (`ReadVoxels`) at each chunk and restore them (`WriteVoxels`) before saving. ___Default:___ true
 --- @field StreamTerrainHeight number -- Vertical height in studs around each chunk to capture terrain voxels. ___Default:___ 256
+--- @field StreamTargetServices {string} | false -- Services scanned to build the deduplicated cell-zone target list before streaming (finds models, parts, and teleport/stage coordinates in Storage/StarterPlayer). ___Default:___ `{ "Workspace", "ReplicatedStorage", "StarterPlayer", "StarterPack", "StarterGui", "Lighting" }`
+--- @field StreamIncludeValues boolean -- Include `CFrameValue` and `Vector3Value` positions from `StreamTargetServices` in the target list. ___Default:___ true
+--- @field StreamUseReplicationFocus boolean -- Temporarily set `LocalPlayer.ReplicationFocus` during `StreamIn` and restore it on cleanup. ___Default:___ true
+--- @field StreamNetworkCheck boolean -- Wait for `Stats.DataReceiveKbps` to settle below threshold before leaving an active chunk. ___Default:___ true
+--- @field StreamGridSweep boolean -- Sweep unvisited interior grid cells within discovered map bounds after frontier discovery to catch disconnected islands. ___Default:___ false
+--- @field StreamSweepMaxPoints number -- Maximum interior grid cells to add during `StreamGridSweep`. ___Default:___ 800
 --- @field SaveSpecialProperties {string} | {[string]: {string}} | false -- Optional whitelist of special/hidden property names (or `{ ClassName = { "Prop" } }`) to read via `gethiddenproperty`. ___Default:___ false
 --- @field ResumeFromCrash boolean -- Track active script/special-property reads in `EXEC_STATE.json` and auto-skip the offending node if a previous run crashed. ___Default:___ false
 --- @field ShutdownWhenDone boolean -- Close the game after a successful save. ___Default:___ false
@@ -3906,6 +3912,12 @@ local function synsaveinstance(...)
 		StreamMaxPasses = 2,
 		StreamTerrain = true,
 		StreamTerrainHeight = 256,
+		StreamTargetServices = { "Workspace", "ReplicatedStorage", "StarterPlayer", "StarterPack", "StarterGui", "Lighting" },
+		StreamIncludeValues = true,
+		StreamUseReplicationFocus = true,
+		StreamNetworkCheck = true,
+		StreamGridSweep = false,
+		StreamSweepMaxPoints = 800,
 		SaveSpecialProperties = false,
 		ResumeFromCrash = false,
 		ShutdownWhenDone = false,
@@ -6827,10 +6839,19 @@ local function synsaveinstance(...)
 	local function Connect(event, func)
 		table.insert(Connections, event:Connect(func))
 	end
-	local streamSavedCFrame, streamSavedAnchored, streamMovedRoot
+	local streamSavedCFrame, streamSavedAnchored, streamMovedRoot, streamSavedReplicationFocus
 	local function Cleanup(aborted)
 		for _, connection in Connections do
 			connection:Disconnect()
+		end
+		if streamSavedReplicationFocus ~= nil then
+			pcall(function()
+				local lp = service.Players.LocalPlayer
+				if lp then
+					lp.ReplicationFocus = streamSavedReplicationFocus or nil
+				end
+			end)
+			streamSavedReplicationFocus = nil
 		end
 		if streamMovedRoot and streamMovedRoot.Parent then
 			pcall(function()
@@ -7279,7 +7300,22 @@ local function synsaveinstance(...)
 			else
 				local seenCells = {}
 				local myChar = LocalPlayer.Character
+				local function isValidWorldPos(p)
+					if typeof(p) ~= "Vector3" then
+						return false
+					end
+					if p.X ~= p.X or p.Y ~= p.Y or p.Z ~= p.Z then
+						return false
+					end
+					if math.abs(p.X) > 100000 or math.abs(p.Y) > 100000 or math.abs(p.Z) > 100000 then
+						return false
+					end
+					return true
+				end
 				local function addPointDedup(p)
+					if not isValidWorldPos(p) then
+						return
+					end
 					local key = string.format("%d,%d,%d", p.X // step, p.Y // step, p.Z // step)
 					if not seenCells[key] then
 						seenCells[key] = true
@@ -7314,7 +7350,48 @@ local function synsaveinstance(...)
 						end
 					end
 				end
-				collectInitialPoints(service.Workspace)
+
+				local targetServices = type(OPTIONS.StreamTargetServices) == "table" and OPTIONS.StreamTargetServices or { "Workspace" }
+				local includeValues = OPTIONS.StreamIncludeValues ~= false
+				local extraServiceTargets = 0
+				for _, svcName in targetServices do
+					local svc = game:FindService(tostring(svcName))
+					if svc then
+						if svc == service.Workspace then
+							collectInitialPoints(svc)
+						else
+							for _, desc in svc:GetDescendants() do
+								local p = nil
+								if desc:IsA("BasePart") or desc:IsA("Model") then
+									p = toPos(desc)
+								elseif includeValues and (desc:IsA("CFrameValue") or desc:IsA("Vector3Value")) then
+									local okV, val = pcall(function() return desc.Value end)
+									if okV then
+										local vp = toPos(val)
+										if vp and vp.Magnitude > 1 then
+											p = vp
+										end
+									end
+								end
+								if p then
+									local before = #points
+									addPointDedup(p)
+									if #points > before then
+										extraServiceTargets += 1
+									end
+								end
+							end
+						end
+					end
+				end
+				if OPTIONS.DashboardEnabled and extraServiceTargets > 0 then
+					inspirePost({
+						session_id = inspireSessionId,
+						logs = {
+							{ level = "INFO", message = string.format("Target list queued %d extra cell zones from Storage/StarterPlayer", extraServiceTargets) },
+						},
+					})
+				end
 			end
 
 			-- Snake / zig-zag grid pathing for auto-discovered points (preserve explicit StreamPositions order)
@@ -7346,6 +7423,15 @@ local function synsaveinstance(...)
 				root.Anchored = true
 				root.AssemblyLinearVelocity = Vector3.zero
 				root.AssemblyAngularVelocity = Vector3.zero
+			end
+
+			if OPTIONS.StreamUseReplicationFocus ~= false then
+				pcall(function()
+					streamSavedReplicationFocus = LocalPlayer.ReplicationFocus or false
+					if streamMovedRoot and streamMovedRoot.Parent then
+						LocalPlayer.ReplicationFocus = streamMovedRoot
+					end
+				end)
 			end
 
 			local capturedChildren = {}
@@ -7647,14 +7733,23 @@ local function synsaveinstance(...)
 					streamDone = true
 				end)
 
+				local netCheck = OPTIONS.StreamNetworkCheck ~= false
+				local statsSvc = netCheck and service.Stats or nil
 				local maxActiveWait = math.max(timeout * 3, 15)
 				while os.clock() - pointStart < maxActiveWait do
 					local now = os.clock()
 					local settleNeeded = totalAdded == 0 and idleWait or waitTime
-					if streamDone and (now - lastAdded >= settleNeeded) then
+					local netBusy = false
+					if statsSvc and totalAdded > 0 then
+						local okNet, kbps = pcall(function() return statsSvc.DataReceiveKbps end)
+						if okNet and type(kbps) == "number" and kbps > 25 then
+							netBusy = true
+						end
+					end
+					if not netBusy and streamDone and (now - lastAdded >= settleNeeded) then
 						break
 					end
-					if (now - pointStart >= timeout) and (now - lastAdded >= settleNeeded) then
+					if not netBusy and (now - pointStart >= timeout) and (now - lastAdded >= settleNeeded) then
 						break
 					end
 					if StatusText then
@@ -7793,6 +7888,58 @@ local function synsaveinstance(...)
 				local pct = math.clamp(math.round(fIdx / math.max(#frontierQueue, 1) * 100), 1, 99)
 				processChunk(frontierQueue[fIdx], string.format("Frontier %d/%d", fIdx, #frontierQueue), pct)
 				fIdx += 1
+			end
+
+			-- Optional interior grid sweep within discovered map bounds to catch disconnected islands
+			if OPTIONS.StreamGridSweep then
+				local bMinX, bMaxX = math.huge, -math.huge
+				local bMinZ, bMaxZ = math.huge, -math.huge
+				local sumY, countY = 0, 0
+				for _, p in points do
+					bMinX, bMaxX = math.min(bMinX, p.X), math.max(bMaxX, p.X)
+					bMinZ, bMaxZ = math.min(bMinZ, p.Z), math.max(bMaxZ, p.Z)
+					sumY += p.Y
+					countY += 1
+				end
+				for _, p in frontierQueue do
+					bMinX, bMaxX = math.min(bMinX, p.X), math.max(bMaxX, p.X)
+					bMinZ, bMaxZ = math.min(bMinZ, p.Z), math.max(bMaxZ, p.Z)
+					sumY += p.Y
+					countY += 1
+				end
+				if bMinX < bMaxX and bMinZ < bMaxZ then
+					local avgY = countY > 0 and (sumY / countY) or 20
+					local maxSweep = math.max(tonumber(OPTIONS.StreamSweepMaxPoints) or 800, 0)
+					local sweepPts = {}
+					local gx0 = (bMinX // step) * step
+					local gx1 = (bMaxX // step) * step
+					local gz0 = (bMinZ // step) * step
+					local gz1 = (bMaxZ // step) * step
+					local rowIdx = 0
+					for gx = gx0, gx1, step do
+						rowIdx += 1
+						local zStart, zEnd, zStep = gz0, gz1, step
+						if rowIdx % 2 == 0 then
+							zStart, zEnd, zStep = gz1, gz0, -step
+						end
+						for gz = zStart, zEnd, zStep do
+							local cand = Vector3.new(gx + step * 0.5, avgY, gz + step * 0.5)
+							if not visitedCells[cellKey(cand)] then
+								table.insert(sweepPts, cand)
+								if #sweepPts >= maxSweep then
+									break
+								end
+							end
+						end
+						if #sweepPts >= maxSweep then
+							break
+						end
+					end
+					for idx, pos in sweepPts do
+						local pct = math.clamp(math.round(idx / math.max(#sweepPts, 1) * 100), 1, 99)
+						processChunk(pos, string.format("Sweep %d/%d", idx, #sweepPts), pct)
+					end
+				end
 			end
 
 			-- Verification passes: check that all models, scripts, and parts are saved;
