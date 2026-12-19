@@ -3711,8 +3711,8 @@ end
 --- @field StreamIdleWait number -- Fast settle wait in seconds when a chunk already has no new descendants arriving. ___Default:___ 0.12
 --- @field StreamTimeout number -- Maximum seconds to wait per target point while streaming. ___Default:___ 5
 --- @field StreamStep number -- Grid spacing in studs when sweeping large models or areas. ___Default:___ 250
---- @field StreamFrontierStep number -- Grid spacing in studs for frontier boundary discovery. ___Default:___ 350
---- @field StreamMaxFrontier number -- Maximum frontier boundary cells to queue after initial points. ___Default:___ 400
+--- @field StreamFrontierStep number -- Grid spacing in studs for frontier boundary discovery. ___Default:___ 280
+--- @field StreamMaxFrontier number -- Maximum frontier boundary cells to queue after initial points. ___Default:___ 1500
 --- @field StreamBoostFPS boolean -- Disable 3D rendering during `StreamIn` to boost streaming speed and reduce thermal/RAM crashes. ___Default:___ false
 --- @field StreamFlySpeed number -- Movement speed in studs/second when `StreamMode` is `"tween"`. ___Default:___ 300
 --- @field StreamPositions {Vector3 | CFrame | Instance} | false -- Optional explicit list of positions/instances to stream in before saving. ___Default:___ false
@@ -3896,8 +3896,8 @@ local function synsaveinstance(...)
 		StreamIdleWait = 0.12,
 		StreamTimeout = 5,
 		StreamStep = 250,
-		StreamFrontierStep = 350,
-		StreamMaxFrontier = 400,
+		StreamFrontierStep = 280,
+		StreamMaxFrontier = 1500,
 		StreamBoostFPS = false,
 		StreamFlySpeed = 300,
 		StreamPositions = false,
@@ -7182,8 +7182,8 @@ local function synsaveinstance(...)
 			local idleWait = tonumber(OPTIONS.StreamIdleWait) or 0.12
 			local timeout = tonumber(OPTIONS.StreamTimeout) or 5
 			local step = math.max(tonumber(OPTIONS.StreamStep) or 250, 32)
-			local frontierStep = math.max(tonumber(OPTIONS.StreamFrontierStep) or 350, step)
-			local maxFrontier = math.max(tonumber(OPTIONS.StreamMaxFrontier) or 400, 0)
+			local frontierStep = math.max(tonumber(OPTIONS.StreamFrontierStep) or 280, step)
+			local maxFrontier = math.max(tonumber(OPTIONS.StreamMaxFrontier) or 1500, 0)
 			local flySpeed = math.max(tonumber(OPTIONS.StreamFlySpeed) or 300, 16)
 			local preserveChunks = OPTIONS.StreamPreserveChunks ~= false
 			local maxPasses = math.max(tonumber(OPTIONS.StreamMaxPasses) or 1, 0)
@@ -7279,19 +7279,36 @@ local function synsaveinstance(...)
 			else
 				local seenCells = {}
 				local myChar = LocalPlayer.Character
+				local function addPointDedup(p)
+					local key = string.format("%d,%d,%d", p.X // step, p.Y // step, p.Z // step)
+					if not seenCells[key] then
+						seenCells[key] = true
+						table.insert(points, p)
+					end
+				end
 				local function collectInitialPoints(container)
 					for _, child in container:GetChildren() do
 						if child ~= myChar and not child:IsA("Terrain") then
 							if child:IsA("Folder") or child:IsA("Configuration") then
 								collectInitialPoints(child)
+							elseif child:IsA("Model") then
+								local okBb, cf, size = pcall(child.GetBoundingBox, child)
+								if okBb and size and (size.X > step or size.Z > step) then
+									local boxPts = {}
+									addBoxPoints(boxPts, cf, size)
+									for _, bp in boxPts do
+										addPointDedup(bp)
+									end
+								else
+									local p = toPos(child)
+									if p then
+										addPointDedup(p)
+									end
+								end
 							else
 								local p = toPos(child)
 								if p then
-									local key = string.format("%d,%d,%d", p.X // step, p.Y // step, p.Z // step)
-									if not seenCells[key] then
-										seenCells[key] = true
-										table.insert(points, p)
-									end
+									addPointDedup(p)
 								end
 							end
 						end
@@ -7604,14 +7621,9 @@ local function synsaveinstance(...)
 					totalAdded += 1
 					lastAdded = os.clock()
 					local cur = added
-					while cur and cur.Parent and cur.Parent ~= watchRoot do
-						if cur:IsA("Folder") or cur:IsA("Configuration") then
-							dirtyRoots[cur] = true
-						end
-						cur = cur.Parent
-					end
-					if cur and cur.Parent == watchRoot then
+					while cur and cur ~= watchRoot do
 						dirtyRoots[cur] = true
+						cur = cur.Parent
 					end
 					if added:IsA("BasePart") then
 						local pending = #frontierQueue - fIdx + 1
@@ -7635,13 +7647,15 @@ local function synsaveinstance(...)
 					streamDone = true
 				end)
 
-				while os.clock() - pointStart < timeout do
+				local maxActiveWait = math.max(timeout * 3, 15)
+				while os.clock() - pointStart < maxActiveWait do
 					local now = os.clock()
-					if streamDone then
-						local settleNeeded = totalAdded == 0 and idleWait or waitTime
-						if now - lastAdded >= settleNeeded then
-							break
-						end
+					local settleNeeded = totalAdded == 0 and idleWait or waitTime
+					if streamDone and (now - lastAdded >= settleNeeded) then
+						break
+					end
+					if (now - pointStart >= timeout) and (now - lastAdded >= settleNeeded) then
+						break
 					end
 					if StatusText then
 						StatusText.Text = string.format("%s (%d new, %d saved)", label, totalAdded, capturedCount)
@@ -7676,11 +7690,41 @@ local function synsaveinstance(...)
 					if capDt > 2 or terDt > 2 then
 						traceNote = string.format(" [move=%.2fs stream=%.2fs cap=%.2fs ter=%.2fs]", moveDt, streamDt, capDt, terDt)
 					end
+					local chunkParts = {}
+					pcall(function()
+						local ov = OverlapParams.new()
+						ov.MaxParts = 40
+						local found = service.Workspace:GetPartBoundsInBox(CFrame.new(pos), Vector3.new(step * 1.3, terrainHeight, step * 1.3), ov)
+						for _, bp in found do
+							if bp:IsA("BasePart") and bp.Transparency < 0.95 then
+								local p = bp.Position
+								local s = bp.Size
+								if s.X * s.Z >= 9 then
+									local c = bp.Color
+									local lv = bp.CFrame.LookVector
+									table.insert(chunkParts, {
+										key = string.format("%s@%d,%d,%d", bp.Name, math.round(p.X), math.round(p.Y), math.round(p.Z)),
+										name = bp.Name,
+										class_name = bp.ClassName,
+										pos_x = math.round(p.X * 10) / 10,
+										pos_y = math.round(p.Y * 10) / 10,
+										pos_z = math.round(p.Z * 10) / 10,
+										size_x = math.round(s.X * 10) / 10,
+										size_y = math.round(s.Y * 10) / 10,
+										size_z = math.round(s.Z * 10) / 10,
+										yaw = math.round(math.atan2(lv.X, lv.Z) * 1000) / 1000,
+										color = string.format("#%02x%02x%02x", math.clamp(math.round(c.R * 255), 0, 255), math.clamp(math.round(c.G * 255), 0, 255), math.clamp(math.round(c.B * 255), 0, 255)),
+									})
+								end
+							end
+						end
+					end)
 					inspirePost({
 						session_id = inspireSessionId,
 						status = string.format("Streaming: %s (%d saved)", label, capturedCount),
 						progress = progressPct,
 						player_pos = { x = pos.X, y = pos.Y, z = pos.Z },
+						showcase_parts = #chunkParts > 0 and chunkParts or nil,
 						cells = {
 							{
 								cell_id = "CELL-" .. cellKey(pos),
@@ -7803,18 +7847,14 @@ local function synsaveinstance(...)
 						local seenLive = {}
 						for _, liveChild in parent:GetChildren() do
 							local clonedChild = bucket[liveChild]
-							local expectedCount = capturedDescCounts[liveChild]
-							local liveDescs = liveChild:GetDescendants()
+							local isContainer = liveChild:IsA("Folder") or liveChild:IsA("Configuration")
 							local missingSnapshotDesc = false
-							if clonedChild and expectedCount then
-								if #liveDescs < expectedCount then
-									missingSnapshotDesc = true
-								else
-									for _, d in liveDescs do
-										if not visitedInstances[d] then
-											missingSnapshotDesc = true
-											break
-										end
+							if not isContainer and clonedChild then
+								local expectedCount = capturedDescCounts[liveChild]
+								if expectedCount then
+									local liveDescs = liveChild:GetDescendants()
+									if #liveDescs < expectedCount then
+										missingSnapshotDesc = true
 									end
 								end
 							end
