@@ -7237,14 +7237,16 @@ local function synsaveinstance(...)
 				return nil
 			end
 
-			local function addBoxPoints(points, cf, size)
+			local function addBoxPoints(points, cf, size, maxXZ, maxY)
 				if size.X <= step and size.Y <= step and size.Z <= step then
 					table.insert(points, cf.Position)
 					return
 				end
-				local nx = math.clamp(math.ceil(size.X / step), 1, 64)
-				local ny = math.clamp(math.ceil(size.Y / step), 1, 16)
-				local nz = math.clamp(math.ceil(size.Z / step), 1, 64)
+				local limXZ = maxXZ or 32
+				local limY = maxY or 4
+				local nx = math.clamp(math.ceil(size.X / step), 1, limXZ)
+				local ny = math.clamp(math.ceil(size.Y / math.max(step, terrainHeight)), 1, limY)
+				local nz = math.clamp(math.ceil(size.Z / step), 1, limXZ)
 				for ix = 0, nx - 1 do
 					local ox = nx == 1 and 0 or (-size.X * 0.5 + (ix + 0.5) * (size.X / nx))
 					for iy = 0, ny - 1 do
@@ -7331,7 +7333,7 @@ local function synsaveinstance(...)
 								local okBb, cf, size = pcall(child.GetBoundingBox, child)
 								if okBb and size and (size.X > step or size.Z > step) then
 									local boxPts = {}
-									addBoxPoints(boxPts, cf, size)
+									addBoxPoints(boxPts, cf, size, 16, 2)
 									for _, bp in boxPts do
 										addPointDedup(bp)
 									end
