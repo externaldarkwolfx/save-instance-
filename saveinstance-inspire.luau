@@ -3707,9 +3707,13 @@ end
 --- @field TreatUnionsAsParts boolean -- Change all [PartOperation]s (unions and intersections) into [Part]s. **RISKY:** you lose the merged shape, but executors that cannot read unions will still show visible parts. ___Default:___ false
 --- @field StreamIn boolean -- When `Workspace.StreamingEnabled` is enabled, fly/move the player (and call `RequestStreamAroundAsync`) to `Object`, `ExtraInstances`, `StreamPositions`, or `Workspace` targets and wait for parts to stream in before saving. ___Default:___ false
 --- @field StreamMode string | false -- How `StreamIn` loads areas: `"fly"` (teleports & anchors character + `RequestStreamAroundAsync`), `"tween"` (flies character at `StreamFlySpeed` + `RequestStreamAroundAsync`), `"request"` (only `RequestStreamAroundAsync`, no character movement), or `false` when disabled. Defaults to `"fly"` when `StreamIn` is enabled. ___Default:___ false
---- @field StreamWaitTime number -- Seconds to wait after the last streamed descendant arrives before moving on or saving. ___Default:___ 1.5
---- @field StreamTimeout number -- Maximum seconds to wait per target point while streaming. ___Default:___ 10
---- @field StreamStep number -- Grid spacing in studs when sweeping large models or areas. ___Default:___ 150
+--- @field StreamWaitTime number -- Seconds to wait after the last streamed descendant arrives before moving on or saving. ___Default:___ 0.6
+--- @field StreamIdleWait number -- Fast settle wait in seconds when a chunk already has no new descendants arriving. ___Default:___ 0.12
+--- @field StreamTimeout number -- Maximum seconds to wait per target point while streaming. ___Default:___ 5
+--- @field StreamStep number -- Grid spacing in studs when sweeping large models or areas. ___Default:___ 250
+--- @field StreamFrontierStep number -- Grid spacing in studs for frontier boundary discovery. ___Default:___ 350
+--- @field StreamMaxFrontier number -- Maximum frontier boundary cells to queue after initial points. ___Default:___ 400
+--- @field StreamBoostFPS boolean -- Disable 3D rendering during `StreamIn` to boost streaming speed and reduce thermal/RAM crashes. ___Default:___ false
 --- @field StreamFlySpeed number -- Movement speed in studs/second when `StreamMode` is `"tween"`. ___Default:___ 300
 --- @field StreamPositions {Vector3 | CFrame | Instance} | false -- Optional explicit list of positions/instances to stream in before saving. ___Default:___ false
 --- @field StreamRestorePosition boolean -- Restore the player's original position after saving finishes (ignored when `SafeMode` is on). ___Default:___ true
@@ -3888,9 +3892,13 @@ local function synsaveinstance(...)
 		BoostFPS = false,
 		StreamIn = false,
 		StreamMode = false,
-		StreamWaitTime = 1.5,
-		StreamTimeout = 10,
-		StreamStep = 150,
+		StreamWaitTime = 0.6,
+		StreamIdleWait = 0.12,
+		StreamTimeout = 5,
+		StreamStep = 250,
+		StreamFrontierStep = 350,
+		StreamMaxFrontier = 400,
+		StreamBoostFPS = false,
 		StreamFlySpeed = 300,
 		StreamPositions = false,
 		StreamRestorePosition = true,
@@ -6848,7 +6856,7 @@ local function synsaveinstance(...)
 		table.clear(sharedStrings)
 		sharedStringId = 1e15
 		if aborted then
-			if OPTIONS.BoostFPS then
+			if OPTIONS.BoostFPS or (OPTIONS.StreamIn and OPTIONS.StreamBoostFPS) then
 				pcall(service.RunService.Set3dRenderingEnabled, service.RunService, true)
 			end
 			if USSI.StatusGui then
@@ -7170,14 +7178,21 @@ local function synsaveinstance(...)
 		local LocalPlayer = service.Players.LocalPlayer
 		if LocalPlayer then
 			local streamMode = string.lower(tostring(OPTIONS.StreamMode or "fly"))
-			local waitTime = tonumber(OPTIONS.StreamWaitTime) or 1.5
-			local timeout = tonumber(OPTIONS.StreamTimeout) or 10
-			local step = math.max(tonumber(OPTIONS.StreamStep) or 150, 32)
+			local waitTime = tonumber(OPTIONS.StreamWaitTime) or 0.6
+			local idleWait = tonumber(OPTIONS.StreamIdleWait) or 0.12
+			local timeout = tonumber(OPTIONS.StreamTimeout) or 5
+			local step = math.max(tonumber(OPTIONS.StreamStep) or 250, 32)
+			local frontierStep = math.max(tonumber(OPTIONS.StreamFrontierStep) or 350, step)
+			local maxFrontier = math.max(tonumber(OPTIONS.StreamMaxFrontier) or 400, 0)
 			local flySpeed = math.max(tonumber(OPTIONS.StreamFlySpeed) or 300, 16)
 			local preserveChunks = OPTIONS.StreamPreserveChunks ~= false
-			local maxPasses = math.max(tonumber(OPTIONS.StreamMaxPasses) or 2, 0)
+			local maxPasses = math.max(tonumber(OPTIONS.StreamMaxPasses) or 1, 0)
 			local saveTerrain = OPTIONS.StreamTerrain ~= false
 			local terrainHeight = math.max(tonumber(OPTIONS.StreamTerrainHeight) or 256, 32)
+
+			if OPTIONS.StreamBoostFPS then
+				pcall(service.RunService.Set3dRenderingEnabled, service.RunService, false)
+			end
 
 			local watchRoot = (Object and typeof(Object) == "Instance" and Object) or service.Workspace
 			local terrain = service.Workspace:FindFirstChildOfClass("Terrain")
@@ -7328,6 +7343,9 @@ local function synsaveinstance(...)
 			local function cellKey(pos)
 				return string.format("%d,%d,%d", pos.X // step, pos.Y // step, pos.Z // step)
 			end
+			local function frontierCellKey(pos)
+				return string.format("%d,%d,%d", pos.X // frontierStep, pos.Y // frontierStep, pos.Z // frontierStep)
+			end
 
 			local function moveToPosition(pos)
 				if not (streamMovedRoot and streamMovedRoot.Parent) and (streamMode == "fly" or streamMode == "tween") then
@@ -7394,8 +7412,10 @@ local function synsaveinstance(...)
 				return nil
 			end
 
+			local dirtyRoots = {}
+			local initialCaptureDone = false
 			local scannedInPass = 0
-			local function captureNode(parent)
+			local function captureNode(parent, onlyDirty)
 				if not preserveChunks then
 					return
 				end
@@ -7423,21 +7443,25 @@ local function synsaveinstance(...)
 									__DEBUG_MODE("StreamIn: failed to create placeholder for " .. child.ClassName)
 								end
 							end
-							captureNode(child)
+							if not onlyDirty or dirtyRoots[child] then
+								captureNode(child, onlyDirty)
+							end
 						else
 							local existing = bucket[child]
-							local descs = child:GetDescendants()
-							local descCount = #descs
-							if existing == nil or (capturedDescCounts[child] or -1) < descCount then
-								local cloned = cloneSafe(child)
-								if cloned then
-									bucket[child] = cloned
-									if capturedDescCounts[child] == nil then
-										capturedCount += 1
-									end
-									capturedDescCounts[child] = descCount
-									for _, d in descs do
-										visitedInstances[d] = true
+							if existing == nil or (not onlyDirty) or dirtyRoots[child] then
+								local descs = child:GetDescendants()
+								local descCount = #descs
+								if existing == nil or (capturedDescCounts[child] or -1) < descCount then
+									local cloned = cloneSafe(child)
+									if cloned then
+										bucket[child] = cloned
+										if capturedDescCounts[child] == nil then
+											capturedCount += 1
+										end
+										capturedDescCounts[child] = descCount
+										for _, d in descs do
+											visitedInstances[d] = true
+										end
 									end
 								end
 							end
@@ -7446,19 +7470,71 @@ local function synsaveinstance(...)
 				end
 			end
 
-			local function hasNonAirVoxel(occs)
-				for x = 1, #occs do
-					local sliceX = occs[x]
-					for y = 1, #sliceX do
-						local sliceY = sliceX[y]
-						for z = 1, #sliceY do
-							if sliceY[z] > 0 then
-								return true
+			local MAT_ID_TO_ENUM = {}
+			for _, m in Enum.Material:GetEnumItems() do
+				MAT_ID_TO_ENUM[m.Value] = m
+			end
+
+			local function packTerrainVoxels(mats, occs)
+				local sx, sy, sz = #occs, #occs[1], #occs[1][1]
+				local total = sx * sy * sz
+				local matBuf = buffer.create(total * 2)
+				local occBuf = buffer.create(total)
+				local nonAir, water, idx = 0, 0, 0
+				for x = 1, sx do
+					local mx, ox = mats[x], occs[x]
+					for y = 1, sy do
+						local my, oy = mx[y], ox[y]
+						for z = 1, sz do
+							local occ = oy[z]
+							if occ > 0 then
+								nonAir += 1
+								local mat = my[z]
+								if mat == Enum.Material.Water then
+									water += 1
+								end
+								buffer.writeu16(matBuf, idx * 2, mat.Value)
+								buffer.writeu8(occBuf, idx, math.clamp(math.round(occ * 255), 1, 255))
 							end
+							idx += 1
 						end
 					end
 				end
-				return false
+				if nonAir == 0 then
+					return nil, 0, 0, total
+				end
+				return { sx = sx, sy = sy, sz = sz, matBuf = matBuf, occBuf = occBuf }, nonAir, water, total
+			end
+
+			local function unpackTerrainVoxels(packed)
+				local sx, sy, sz = packed.sx, packed.sy, packed.sz
+				local matBuf, occBuf = packed.matBuf, packed.occBuf
+				local mats = table.create(sx)
+				local occs = table.create(sx)
+				local air = Enum.Material.Air
+				local idx = 0
+				for x = 1, sx do
+					local mx, ox = table.create(sy), table.create(sy)
+					for y = 1, sy do
+						local my, oy = table.create(sz), table.create(sz)
+						for z = 1, sz do
+							local ob = buffer.readu8(occBuf, idx)
+							if ob > 0 then
+								my[z] = MAT_ID_TO_ENUM[buffer.readu16(matBuf, idx * 2)] or air
+								oy[z] = ob / 255
+							else
+								my[z] = air
+								oy[z] = 0
+							end
+							idx += 1
+						end
+						mx[y] = my
+						ox[y] = oy
+					end
+					mats[x] = mx
+					occs[x] = ox
+				end
+				return mats, occs
 			end
 
 			local function captureTerrainAt(pos)
@@ -7477,63 +7553,43 @@ local function synsaveinstance(...)
 					pos + Vector3.new(halfStep, halfH, halfStep)
 				):ExpandToGrid(4)
 				local ok, mats, occs = pcall(terrain.ReadVoxels, terrain, region, 4)
-				if ok and mats and occs and hasNonAirVoxel(occs) then
-					table.insert(capturedTerrainChunks, {
-						region = region,
-						mats = mats,
-						occs = occs,
-					})
-					if OPTIONS.DashboardEnabled then
-						local nonAir, water = 0, 0
-						for x = 1, #occs do
-							for y = 1, #occs[x] do
-								for z = 1, #occs[x][y] do
-									if occs[x][y][z] > 0 then
-										nonAir += 1
-										if mats[x][y][z] == Enum.Material.Water then
-											water += 1
-										end
-									end
-								end
-							end
-						end
-						inspirePost({
-							session_id = inspireSessionId,
-							terrain = {
-								{
-									cell_id = "CELL-" .. tKey,
-									region_center = string.format("%.0f, %.0f, %.0f", pos.X, pos.Y, pos.Z),
-									voxel_count = #occs * #occs[1] * #occs[1][1],
-									non_air_voxels = nonAir,
-									water_voxels = water,
-									materials = { Water = water, Solid = nonAir - water },
-									status = "Captured",
-								},
-							},
+				if ok and mats and occs then
+					local packed, nonAir, water, totalVoxels = packTerrainVoxels(mats, occs)
+					if packed then
+						table.insert(capturedTerrainChunks, {
+							region = region,
+							packed = packed,
 						})
+						if OPTIONS.DashboardEnabled then
+							inspirePost({
+								session_id = inspireSessionId,
+								terrain = {
+									{
+										cell_id = "CELL-" .. tKey,
+										region_center = string.format("%.0f, %.0f, %.0f", pos.X, pos.Y, pos.Z),
+										voxel_count = totalVoxels,
+										non_air_voxels = nonAir,
+										water_voxels = water,
+										materials = { Water = water, Solid = nonAir - water },
+										status = "Captured",
+									},
+								},
+							})
+						end
 					end
 				end
 			end
 
 			local fIdx = 1
-			local frontierMaxTotal = 4096
+			local frontierVisited = {}
 			local frontierWarned = false
 			local chunkStepNum = 0
 			local function processChunk(pos, label, progressPct)
 				chunkStepNum += 1
 				visitedCells[cellKey(pos)] = true
+				frontierVisited[frontierCellKey(pos)] = true
 				if StatusText then
 					StatusText.Text = string.format("%s: moving...", label)
-				end
-				if OPTIONS.DashboardEnabled and chunkStepNum >= 250 then
-					inspirePost({
-						session_id = inspireSessionId,
-						status = string.format("Streaming: %s (moving)", label),
-						progress = progressPct,
-						logs = {
-							{ level = "INFO", message = string.format("[TRACE] %s start @ (%.0f, %.0f, %.0f)", label, pos.X, pos.Y, pos.Z) },
-						},
-					})
 				end
 
 				local tMove = os.clock()
@@ -7543,16 +7599,27 @@ local function synsaveinstance(...)
 				local lastAdded = os.clock()
 				local pointStart = lastAdded
 				local totalAdded = 0
+				table.clear(dirtyRoots)
 				local conn = watchRoot.DescendantAdded:Connect(function(added)
 					totalAdded += 1
 					lastAdded = os.clock()
+					local cur = added
+					while cur and cur.Parent and cur.Parent ~= watchRoot do
+						if cur:IsA("Folder") or cur:IsA("Configuration") then
+							dirtyRoots[cur] = true
+						end
+						cur = cur.Parent
+					end
+					if cur and cur.Parent == watchRoot then
+						dirtyRoots[cur] = true
+					end
 					if added:IsA("BasePart") then
 						local pending = #frontierQueue - fIdx + 1
-						if pending < 512 and #frontierQueue < frontierMaxTotal then
+						if pending < maxFrontier and #frontierQueue < maxFrontier then
 							local ap = added.Position
-							local ak = cellKey(ap)
-							if not visitedCells[ak] then
-								visitedCells[ak] = true
+							local ak = frontierCellKey(ap)
+							if not frontierVisited[ak] and not visitedCells[cellKey(ap)] then
+								frontierVisited[ak] = true
 								table.insert(frontierQueue, ap)
 							end
 						elseif not frontierWarned and __DEBUG_MODE then
@@ -7562,28 +7629,38 @@ local function synsaveinstance(...)
 					end
 				end)
 
-				-- Run RequestStreamAroundAsync in task.spawn with hard timeout so Roblox C++ never hangs the loop
 				local streamDone = false
 				task.spawn(function()
 					pcall(LocalPlayer.RequestStreamAroundAsync, LocalPlayer, pos, timeout)
 					streamDone = true
 				end)
 
-				while (not streamDone or os.clock() - lastAdded < waitTime) and os.clock() - pointStart < timeout do
+				while os.clock() - pointStart < timeout do
+					local now = os.clock()
+					if streamDone then
+						local settleNeeded = totalAdded == 0 and idleWait or waitTime
+						if now - lastAdded >= settleNeeded then
+							break
+						end
+					end
 					if StatusText then
 						StatusText.Text = string.format("%s (%d new, %d saved)", label, totalAdded, capturedCount)
 					end
-					task.wait(0.1)
+					task.wait(0.05)
 				end
 				conn:Disconnect()
 				local streamDt = os.clock() - pointStart
 
-				task.wait(0.03)
-
-				-- Save/snapshot this chunk before moving to the next chunk
+				-- Save/snapshot only dirty roots (or full pass on chunk 1)
 				local tCap = os.clock()
 				scannedInPass = 0
-				local okCap, errCap = pcall(captureNode, watchRoot)
+				local okCap, errCap = true, nil
+				if not initialCaptureDone or totalAdded > 0 then
+					okCap, errCap = pcall(captureNode, watchRoot, initialCaptureDone)
+					if okCap then
+						initialCaptureDone = true
+					end
+				end
 				local capDt = os.clock() - tCap
 
 				local tTer = os.clock()
@@ -7596,8 +7673,8 @@ local function synsaveinstance(...)
 
 				if OPTIONS.DashboardEnabled then
 					local traceNote = ""
-					if chunkStepNum >= 250 or capDt > 2 or terDt > 2 then
-						traceNote = string.format(" [move=%.2fs stream=%.2fs cap=%.2fs ter=%.2fs ok=%s/%s]", moveDt, streamDt, capDt, terDt, tostring(okCap), tostring(okTer))
+					if capDt > 2 or terDt > 2 then
+						traceNote = string.format(" [move=%.2fs stream=%.2fs cap=%.2fs ter=%.2fs]", moveDt, streamDt, capDt, terDt)
 					end
 					inspirePost({
 						session_id = inspireSessionId,
@@ -7628,7 +7705,9 @@ local function synsaveinstance(...)
 				if StatusText then
 					StatusText.Text = string.format("%s - chunk saved (%d total)", label, capturedCount)
 				end
-				task.wait()
+				if chunkStepNum % 20 == 0 then
+					task.wait()
+				end
 			end
 
 			if OPTIONS.DashboardEnabled and #points > 0 then
@@ -7766,9 +7845,15 @@ local function synsaveinstance(...)
 				if StatusText then
 					StatusText.Text = string.format("Restoring %d terrain chunks...", #capturedTerrainChunks)
 				end
-				for _, chunk in capturedTerrainChunks do
-					pcall(terrain.WriteVoxels, terrain, chunk.region, 4, chunk.mats, chunk.occs)
+				for i, chunk in capturedTerrainChunks do
+					local mats, occs = unpackTerrainVoxels(chunk.packed)
+					pcall(terrain.WriteVoxels, terrain, chunk.region, 4, mats, occs)
+					capturedTerrainChunks[i] = nil
+					if i % 10 == 0 then
+						task.wait()
+					end
 				end
+				table.clear(capturedTerrainChunks)
 			end
 		end
 		end, debug.traceback)
@@ -8238,7 +8323,7 @@ local function synsaveinstance(...)
 		return debug.traceback(err)
 	end)
 
-	if OPTIONS.BoostFPS then
+	if OPTIONS.BoostFPS or (OPTIONS.StreamIn and OPTIONS.StreamBoostFPS) then
 		pcall(function()
 			local max = 5
 			task.delay(
@@ -8268,6 +8353,9 @@ local function synsaveinstance(...)
 
 	if OPTIONS.DashboardEnabled then
 		local batch = {}
+		local landmarks = {}
+		local serviceCounts = {}
+		local classCounts = {}
 		local minX, minY, minZ = math.huge, math.huge, math.huge
 		local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
 		local objIdx = 0
@@ -8278,21 +8366,52 @@ local function synsaveinstance(...)
 		for _, svcName in servicesToScan do
 			local svc = game:FindService(svcName)
 			if svc then
-				for _, child in svc:GetChildren() do
+				local svcChildren = svc:GetChildren()
+				serviceCounts[svcName] = #svcChildren
+				for _, child in svcChildren do
 					objIdx += 1
+					classCounts[child.ClassName] = (classCounts[child.ClassName] or 0) + 1
 					local px, py, pz
+					local sx, sy, sz
+					local childCount = #child:GetChildren()
 					if child:IsA("BasePart") then
-						px, py, pz = child.Position.X, child.Position.Y, child.Position.Z
+						local p = child.Position
+						local s = child.Size
+						px, py, pz = p.X, p.Y, p.Z
+						sx, sy, sz = s.X, s.Y, s.Z
 					elseif child:IsA("Model") then
-						local okPv, pv = pcall(child.GetPivot, child)
-						if okPv then
-							px, py, pz = pv.Position.X, pv.Position.Y, pv.Position.Z
+						local okBb, bbCf, bbSz = pcall(child.GetBoundingBox, child)
+						if okBb and bbCf and bbSz then
+							px, py, pz = bbCf.Position.X, bbCf.Position.Y, bbCf.Position.Z
+							sx, sy, sz = bbSz.X, bbSz.Y, bbSz.Z
+						else
+							local okPv, pv = pcall(child.GetPivot, child)
+							if okPv then
+								px, py, pz = pv.Position.X, pv.Position.Y, pv.Position.Z
+							end
 						end
 					end
 					if px then
-						minX, maxX = math.min(minX, px), math.max(maxX, px)
-						minY, maxY = math.min(minY, py), math.max(maxY, py)
-						minZ, maxZ = math.min(minZ, pz), math.max(maxZ, pz)
+						local hx, hy, hz = (sx or 0) * 0.5, (sy or 0) * 0.5, (sz or 0) * 0.5
+						minX, maxX = math.min(minX, px - hx), math.max(maxX, px + hx)
+						minY, maxY = math.min(minY, py - hy), math.max(maxY, py + hy)
+						minZ, maxZ = math.min(minZ, pz - hz), math.max(maxZ, pz + hz)
+						if svcName == "Workspace" then
+							local footprint = ((sx or 4) * (sz or 4)) + (childCount * 25)
+							table.insert(landmarks, {
+								name = child.Name,
+								class_name = child.ClassName,
+								service = svcName,
+								pos_x = math.round(px * 10) / 10,
+								pos_y = math.round(py * 10) / 10,
+								pos_z = math.round(pz * 10) / 10,
+								size_x = sx and (math.round(sx * 10) / 10) or 4,
+								size_y = sy and (math.round(sy * 10) / 10) or 4,
+								size_z = sz and (math.round(sz * 10) / 10) or 4,
+								child_count = childCount,
+								_score = footprint,
+							})
+						end
 					end
 					if #batch < 500 then
 						table.insert(batch, {
@@ -8302,7 +8421,7 @@ local function synsaveinstance(...)
 							service = svcName,
 							parent_name = svcName,
 							full_path = child:GetFullName(),
-							child_count = #child:GetChildren(),
+							child_count = childCount,
 							status = ok and "Captured" or "Failed",
 							snapshot_version = 1,
 							pos_x = px,
@@ -8315,6 +8434,19 @@ local function synsaveinstance(...)
 				end
 			end
 		end
+		table.sort(landmarks, function(a, b)
+			return a._score > b._score
+		end)
+		local topLandmarks = {}
+		for i = 1, math.min(#landmarks, 120) do
+			local lm = landmarks[i]
+			lm._score = nil
+			table.insert(topLandmarks, lm)
+		end
+		local hasTerrain = false
+		pcall(function()
+			hasTerrain = workspace.Terrain and workspace.Terrain:CountCells() > 0
+		end)
 		inspirePost({
 			session_id = inspireSessionId,
 			status = ok and "Completed" or "Failed",
@@ -8327,6 +8459,14 @@ local function synsaveinstance(...)
 			perf = {
 				serialize_ms = math.round(elapse_t * 1000),
 				binary_size_mb = math.round((totalsize / 1048576) * 100) / 100,
+			},
+			showcase = {
+				file_path = placename,
+				has_terrain = hasTerrain,
+				total_top_level = objIdx,
+				service_counts = serviceCounts,
+				class_counts = classCounts,
+				landmarks = topLandmarks,
 			},
 			objects = batch,
 			logs = {
